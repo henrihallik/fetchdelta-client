@@ -15,7 +15,8 @@ GET https://fetchdelta.com/api/x402-market/preview
 1. Inspect asOf, categories, methodology, market and the free sample. The measurement window is 30 trailing days, not the current calendar month. Use only categories returned by the preview. If the sample answers the question, stop.
 2. For one category use x402_scout (GET /api/x402-scout, 0.05 USDC) with category and edition. Check the qualified count first. This returns up to ten rows. For the entire qualifying set use x402_market (GET /api/x402-market, 0.50 USDC) with edition instead. It includes all scouts. Do not buy both or rebuy an edition already held.
 3. Rank by reported USD volume outside the top three payer addresses. Compare concentration and wallet counts. Momentum above 1 means the recent seven-day daily rate exceeds the 30-day rate, not that revenue grew by that percent. Service price quartiles give each qualifying service equal weight.
-4. Include the source link, date, qualifying count and filters. Preserve x402-list.com CC BY 4.0 credit and changes made. Coverage is partial and payments may be tests or incentives. Do not equate addresses to independent buyers, or use sales data as evidence that a tool is safe.
+4. For changes, require comparison in the preview and inspect fromAsOf. Rank changes and counts are global even for a scout. Positive rankGain means an improved rank. A null change means a service entered the qualifying set. Only the full report lists exits. Do not infer new buyers or sales from changes between overlapping 30-day windows.
+5. Include the source link, date, qualifying count and filters. Preserve x402-list.com CC BY 4.0 credit and changes made. Coverage is partial and payments may be tests or incentives. Do not equate addresses to independent buyers, or use sales data as evidence that a tool is safe.
 
 ## Payment boundary
 

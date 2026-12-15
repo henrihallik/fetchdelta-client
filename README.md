@@ -139,6 +139,8 @@ Each hour is assigned by its start in the city's time zone, or UTC for stations 
 
 ## Market Benchmarks
 
+To track changes, check for `comparison` in the free preview. This is available when a compatible earlier measurement is at most 36 hours apart. It counts entries, exits and median increases/decreases across the full market. The full report lists exits. Each ranked row has a global rank and a `change` object when comparing windows. A null change means the service entered the qualifying set, not necessarily that it launched. Positive `rankGain` means an improvement. Other changes subtract the earlier value from the current one. These are overlapping 30-day windows, not new sales or customers since `comparison.fromAsOf`.
+
 The [free JSON sample](https://fetchdelta.com/api/x402-market/preview) includes the edition hash, measurement time, coverage, price quartiles, filters and top three rows. Use the same commands with either CLI. For a single category, `x402-scout` returns up to ten rows and one cohort's price bands. Categories are case-sensitive and listed in the preview. The default is All. The full `x402-market` includes every qualifying row and every category, so there is no need to purchase both.
 
 With an authorized budget, use `fetchdelta pay x402-scout --category Data --edition <hash>` or `fetchdelta pay x402-market --edition <hash>`. Both buyers check availability and pin the preview edition before signing. An unavailable category or changed edition stops purchase. Store the edition with your results to skip duplicates across invocations. Reports are generated on demand and can be up to 36 hours old.
