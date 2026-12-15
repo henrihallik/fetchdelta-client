@@ -1,6 +1,6 @@
 # FetchDelta Client
 
-Node.js 22+ command-line and JavaScript client for [FetchDelta](https://fetchdelta.com). Compare x402 market demand, benchmark observed prices and monitor public pages. Inspect offers for free or buy results within an operator-authorized USDC budget.
+Node.js 22+ command-line and JavaScript client for [FetchDelta](https://fetchdelta.com). Find weather windows, compare x402 market demand, benchmark observed prices and monitor public pages. Inspect offers for free or buy results within an operator-authorized USDC budget.
 
 The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`eip155:8453`). There is no subscription or automatic renewal. This repository contains the client only, not the private server or its credentials.
 
@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.4.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.5.0
 npx --no-install fetchdelta --help
 ```
 
@@ -17,6 +17,8 @@ npx --no-install fetchdelta --help
 
 ```sh
 npx --no-install fetchdelta discover
+npx --no-install fetchdelta preview weather --city London --country GB
+npx --no-install fetchdelta inspect weather --lat 59.44 --lon 24.75 --durationHours 3
 npx --no-install fetchdelta preview market
 npx --no-install fetchdelta inspect x402-scout --category Data
 npx --no-install fetchdelta inspect x402-market
@@ -35,8 +37,17 @@ These commands need no wallet and cannot pay. `discover` reads the API manifest 
 | `page-watch-30d` | 0.50 USDC | 1-5 |
 | `x402-scout` | 0.05 USDC | None |
 | `x402-market` | 0.50 USDC | None |
+| `weather` | 0.005 USDC | None |
 
 Inspect each endpoint for current terms. The client rejects a higher price unless an operator explicitly authorizes a higher `MAX_PAYMENT_USDC`. The limit is per invocation, not a cumulative wallet budget; an agent runner must also enforce its authorized total budget.
+
+## Weather Windows
+
+The [free current-hour forecast](https://fetchdelta.com/api/weather/preview?city=Tallinn) includes issue time, station, distance and coverage. Use `--city "New York" --country US`, `--lat 59.44 --lon 24.75` or `--station EETN` with either CLI. The city index covers selected cities and capitals. Where multiple entries match, preview shows the largest. Both clients stop before signing until you narrow it to one match. Confirm the location before authorizing a purchase.
+
+For example, with explicit budget authorization: `fetchdelta pay weather --city Tallinn --durationHours 3 --maxPrecipPct 20 --maxWindKph 15 --minTempC 5`. This purchases the next 48 full UTC hours plus every contiguous interval meeting all limits for at least three hours. `--maxTempC` is optional. Defaults: two hours, at most 25% hourly precipitation probability and 20 km/h wind, no temperature limits. A forecast may have no matching windows. Hourly probabilities do not describe the probability across an entire window.
+
+Forecasts, not observations or warnings. The station must be within 50 km, the model issue under 12 hours old. Temperature and sustained wind refer to the end of each UTC hour. Precipitation and peak gust refer to the preceding hour. Missing optional fields are null. Based on [Deutscher Wetterdienst MOSMIX](https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_L/) and [GeoNames](https://www.geonames.org/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Station selection, unit conversion and intervals by FetchDelta. Preserve the provenance if sharing.
 
 ## Market Benchmarks
 
@@ -91,6 +102,7 @@ The hosted Cloudflare Worker provides MCP; the local Express app provides HTTP A
 npx --no-install fetchdelta-mcp tools
 npx --no-install fetchdelta-mcp preview market
 npx --no-install fetchdelta-mcp inspect x402-scout --category Data
+npx --no-install fetchdelta-mcp preview weather --city Tallinn
 npx --no-install fetchdelta-mcp preview https://example.com
 npx --no-install fetchdelta-mcp inspect resolve https://example.com
 # Only with a wallet and budget already authorized by its operator:

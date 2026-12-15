@@ -2,7 +2,7 @@
 import { open, readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
-export const CLIENT_VERSION = "0.4.0";
+export const CLIENT_VERSION = "0.5.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -11,6 +11,7 @@ const PRODUCTS = {
   "page-watch-30d": { path: "/api/page-watch-30d", maxUrls: 5, price: "0.50" },
   "x402-scout": { path: "/api/x402-scout", maxUrls: 0, price: "0.05" },
   "x402-market": { path: "/api/x402-market", maxUrls: 0, price: "0.50" },
+  weather: { path: "/api/weather", maxUrls: 0, price: "0.005" },
 };
 export const prices = Object.freeze(Object.fromEntries(Object.entries(PRODUCTS).map(([name, p]) => [name, p.price])));
 const USDC = {
@@ -31,6 +32,23 @@ export function buildEndpoint(baseUrl, action, urls = []) {
   const product = PRODUCTS[action];
   if (!Object.hasOwn(PRODUCTS, action)) throw new Error(`Unknown action: ${action}`);
   const endpoint = new URL(product.path, validateBaseUrl(baseUrl));
+  if (action === "weather") {
+    const allowed = ["city", "country", "lat", "lon", "station", "maxPrecipPct", "maxWindKph", "minTempC", "maxTempC", "durationHours"];
+    if (!Array.isArray(urls) || urls.length % 2) throw new Error("Weather requires named options.");
+    const q = endpoint.searchParams;
+    for (let i = 0; i < urls.length; i += 2) {
+      const key = urls[i].slice(2);
+      if (!urls[i].startsWith("--") || !allowed.includes(key) || q.has(key) || !String(urls[i + 1]).trim()) {
+        throw new Error("Invalid or repeated weather option.");
+      }
+      q.set(key, urls[i + 1]);
+    }
+    if (q.has("lat") !== q.has("lon") || Number(q.has("city")) + Number(q.has("lat")) + Number(q.has("station")) !== 1 ||
+        (q.has("country") && !q.has("city"))) {
+      throw new Error("Use --city [--country], --lat with --lon, or --station.");
+    }
+    return endpoint;
+  }
   if (product.maxUrls === 0) {
     if (!Array.isArray(urls) || urls.length % 2) throw new Error("Market actions accept named options only.");
     for (let i = 0; i < urls.length; i += 2) {
@@ -119,6 +137,22 @@ export async function previewMarket(baseUrl, fetchImpl = fetch) {
   }));
 }
 
+export async function previewWeather(endpoint, fetchImpl = fetch) {
+  const url = new URL("/api/weather/preview", validateBaseUrl(endpoint));
+  url.search = new URL(endpoint).search;
+  return readJsonResponse(await fetchImpl(url, {
+    headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30000),
+  }));
+}
+
+export function checkWeatherPreview(preview) {
+  if (preview?.place?.matches > 1) throw new Error("Multiple city matches. Preview and specify --country or --station before payment.");
+  if (!preview?.station?.id || !Number.isFinite(preview.station.distanceKm) || preview.station.distanceKm > 50 ||
+      !Number.isFinite(preview.currentHour?.tempC) || preview.offer?.hours !== 48) {
+    throw new Error("No usable 48-hour weather forecast.");
+  }
+}
+
 export function checkMarketPreview(endpoint, preview) {
   const category = endpoint.searchParams.get("category") || "All";
   const group = category === "All" ? preview?.market : preview?.categories?.find((row) => row.category === category);
@@ -155,6 +189,7 @@ export function paymentPolicy(maxUsdc, network = "eip155:8453") {
 export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "eip155:8453", fetchImpl = fetch }) {
   if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
   endpoint = new URL(endpoint);
+  if (endpoint.pathname === "/api/weather") checkWeatherPreview(await previewWeather(endpoint, fetchImpl));
   if (["/api/x402-scout", "/api/x402-market"].includes(endpoint.pathname)) {
     checkMarketPreview(endpoint, await previewMarket(endpoint.origin, fetchImpl));
   }
@@ -197,6 +232,8 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`FetchDelta client ${CLIENT_VERSION} (Node.js 22+)
   discover
   preview <url|market>
+  preview|inspect|pay weather --city <name> [--country GB] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15]
+  Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --minTempC 10 --maxTempC 25
   inspect|pay x402-scout [--category Data] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
@@ -216,6 +253,10 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     if (mode === "preview") {
+      if (action === "weather") {
+        console.log(JSON.stringify(await previewWeather(buildEndpoint(baseUrl, action, args)), null, 2));
+        return;
+      }
       if (!action || args.length) throw new Error("Use preview <url>.");
       console.log(JSON.stringify(action === "market" ? await previewMarket(baseUrl) : await previewPage(baseUrl, action), null, 2));
       return;

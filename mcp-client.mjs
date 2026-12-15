@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { open, readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { buildEndpoint, checkMarketPreview, CLIENT_VERSION, paymentPolicy, prices } from "./agent-client.mjs";
+import { buildEndpoint, checkMarketPreview, checkWeatherPreview, CLIENT_VERSION, paymentPolicy, prices } from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
 
@@ -33,7 +33,7 @@ export async function connectMcp(baseUrl = "https://fetchdelta.com", fetchImpl =
 function callParams(baseUrl, action, urls, retainAccess = false) {
   const endpoint = buildEndpoint(baseUrl, action, urls);
   return {
-    name: action.replaceAll("-", "_"), arguments: action.startsWith("x402-")
+    name: action.replaceAll("-", "_"), arguments: action.startsWith("x402-") || action === "weather"
       ? Object.fromEntries(endpoint.searchParams) : { urls: endpoint.searchParams.getAll("url") },
     ...(retainAccess ? { _meta: { "com.fetchdelta/retain-watch-access": true } } : {}),
   };
@@ -62,6 +62,11 @@ export async function payMcp(client, baseUrl, action, urls, {
       urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
     }
     const params = callParams(baseUrl, action, urls, true);
+    if (action === "weather") {
+      const preview = await client.callTool({ name: "preview_weather", arguments: params.arguments });
+      if (preview.isError) throw new Error(preview.structuredContent?.error || "Weather preview unavailable.");
+      checkWeatherPreview(preview.structuredContent);
+    }
     if (action === "page-watch-30d" && !receiptPath) throw new Error("Watch purchases require a private receipt file.");
     // Reserve durable, exclusive storage before allowing the wallet to sign.
     if (receiptPath) receiptFile = await open(receiptPath, "wx", 0o600);
@@ -121,6 +126,8 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`FetchDelta MCP client ${CLIENT_VERSION} (Node.js 22+)
   tools
   preview <url|market>
+  preview|inspect|pay weather --city <name> [--country GB] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15]
+  Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --minTempC 10 --maxTempC 25
   inspect|pay x402-scout [--category Data] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
@@ -139,6 +146,8 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     if (mode === "tools") {
       if (action || args.length) throw new Error("Use tools without arguments.");
       result = await client.listTools();
+    } else if (mode === "preview" && action === "weather") {
+      result = await client.callTool({ name: "preview_weather", arguments: callParams(baseUrl, action, args).arguments });
     } else if (mode === "preview") {
       if (!action || args.length) throw new Error("Use preview <url>.");
       result = await client.callTool(action === "market" ? { name: "preview_market", arguments: {} } : { name: "preview_page", arguments: { url: action } });

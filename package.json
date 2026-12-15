@@ -1,7 +1,7 @@
 {
   "name": "fetchdelta-client",
-  "version": "0.4.0",
-  "description": "Budget-capped x402 client for FetchDelta market benchmarks and public-page APIs",
+  "version": "0.5.0",
+  "description": "Budget-capped x402 client for FetchDelta weather, market benchmarks and public-page APIs",
   "type": "module",
   "license": "MIT",
   "engines": { "node": ">=22" },
@@ -11,7 +11,7 @@
   "repository": { "type": "git", "url": "https://github.com/henrihallik/fetchdelta-client.git" },
   "homepage": "https://fetchdelta.com",
   "bugs": { "url": "https://github.com/henrihallik/fetchdelta-client/issues" },
-  "keywords": ["ai-agents", "x402", "usdc", "markdown", "page-monitoring", "fetchdelta"],
+  "keywords": ["ai-agents", "x402", "usdc", "weather", "mcp", "markdown", "page-monitoring", "fetchdelta"],
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",
     "@x402/core": "2.7.0",
