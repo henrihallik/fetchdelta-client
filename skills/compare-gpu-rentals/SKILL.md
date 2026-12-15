@@ -10,6 +10,8 @@ Replace example parameters with the requested inputs. Do not send sensitive data
 
 GET https://fetchdelta.com/api/gpu-prices/preview?model=h100&gpus=8&hours=24
 
+Free unpacked JSON example: https://fetchdelta.com/samples/gpu-history.json (H100 week of 2026-12-07; historical example only). Use edition from the live preview, not sourceEdition from this file.
+
 ## Decide what is needed
 
 1. Use the actual workload. Set model (family h100 or a variant such as h100-sxm), gpus (1-1024 concurrent GPUs), hours (1-8760 whole hours), market (on_demand or interruptible spot) and optional minVram (GB per GPU). List valid model IDs from models. The preview includes one sample rate, not a provider ranking.

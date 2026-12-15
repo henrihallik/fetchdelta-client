@@ -87,6 +87,18 @@ curl -fsS https://fetchdelta.com/a2a -H 'Content-Type: application/json' -H 'A2A
 
 The [free sample](https://fetchdelta.com/api/gpu-prices/preview) includes one rate, provider count, model IDs, dated sources, a weekly benchmark where supported, coverage, edition and archive metadata. Check dates before purchase. Neither product rents GPUs or confirms capacity.
 
+Try a [fixed example of the unpacked JSON](https://fetchdelta.com/samples/gpu-history.json) without installing a client or using a wallet. It covers three H100 billing types in the week of 2026-12-07 and one separate dated eight-GPU rate. This extract has `sample: true`, not a live quote or receipt. Use only a fresh preview to pin an edition.
+
+```js
+const url = "https://fetchdelta.com/samples/gpu-history.json";
+const response = await fetch(url, { redirect: "error" });
+if (!response.ok) throw new Error("Sample unavailable");
+const { columns, rows } = await response.json();
+const weekly = rows.map(row => Object.fromEntries(columns.map((key, i) => [key, row[i]])));
+console.table(weekly.map(({ billing, providerMedian, vsDemandPct, breakEvenPct }) =>
+  ({ billing, providerMedian, vsDemandPct, breakEvenPct })));
+```
+
 For [weekly H100 history](https://fetchdelta.com/api/gpu-prices/preview?model=h100-sxm), look at `history`, not the counts for the entire archive. Compare the first and latest weeks, observed week count, billing counts, available reservation terms and up to three real latest-week rows (`history.sampleRows` in `archive.columns` order). History is by family, not the specific node or variant. A null history means no matching sample: check `archive.models` before considering the archive. Rental model IDs are listed separately in `models`. Do not buy again for another model in the same edition.
 
 The weekly series comes from [GetDeploying GPU rental price history](https://getdeploying.com/dataset/gpu-prices) ([weekly JSON](https://getdeploying.com/dataset/gpu-prices/weekly.json)). A single source supplies rates for each edition: [United Compute GPU Price Tracker](https://unitedcompute.ai/gpu-price-tracker) ([offer data](https://github.com/United-Compute/gpu-price-tracker)), or [GPU Economy](https://gpueconomy.com/prices.json) ([specs](https://gpueconomy.com/gpus.json)) as fallback. United Compute estimates use fresh in-stock datacenter offers at the source timestamp, before VAT. Excludes resellers, community hosts and GPU partitions. Multi-GPU rates bill every GPU in the unit. All sources are [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). FetchDelta filters, groups, ranks and derives analytics. Keep the edition's attribution and provider links with shared data. No endorsement.
