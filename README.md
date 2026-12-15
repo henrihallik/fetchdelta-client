@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.8.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.9.0
 npx --no-install fetchdelta --help
 ```
 
@@ -56,6 +56,20 @@ These commands need no wallet and cannot pay. `discover` reads the API manifest 
 | `gpu-history` | 2.00 USDC | None |
 
 Inspect each endpoint for current terms. The client rejects a higher price unless an operator explicitly authorizes a higher `MAX_PAYMENT_USDC`. The limit is per invocation, not a cumulative wallet budget; an agent runner must also enforce its authorized total budget.
+
+## Check Pricing Evidence
+
+Preview a public pricing page without connecting a wallet:
+
+```sh
+npx --no-install fetchdelta preview https://developers.cloudflare.com/workers/platform/pricing/
+```
+
+Check `pricePreview.sample` for context. A quoted prize, old price, unrelated total or text in a link is not a verified plan. Use the preview alone when sufficient. The HTTP and MCP clients check all requested previews again before a pricing purchase, skip empty results and pin the evidence digests in distinct URL order. A mismatch returns HTTP 409 before settlement. Custom clients can pass the same comma-separated values as `evidence` to `pricing_snapshot` or `GET /api/pricing-snapshot`.
+
+The pack includes the first context for each of up to 100 distinct currency mentions per source. Check `priceMentionsTruncated` and `markdownTruncated`. Offsets `index` and `start` are zero-based UTF-16 indices of the price and its context in the full Markdown. `sourceSha256` hashes the decoded HTTP body before text conversion. `markdownSha256` hashes the full UTF-8 Markdown. For each page, hash each exact UTF-8 context and compare with `contextSha256`, then hash `JSON.stringify(priceEvidence.map(r => [r.price,r.index,r.start,r.contextSha256]))` as UTF-8 without a trailing newline and compare with the saved preview digest.
+
+Run `npx --no-install fetchdelta audit pricing-snapshot --receipt <file>` offline on a pricing receipt saved with either buyer. It checks consistency with the saved evidence, not the current site, authenticity, completeness of truncated data or settlement. If a check fails, keep the receipt; do not pay again.
 
 ## Existing x402 Clients
 

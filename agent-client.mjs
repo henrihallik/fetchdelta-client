@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.8.0";
+export const CLIENT_VERSION = "0.9.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -204,6 +204,55 @@ export function checkGpuPreview(endpoint, preview) {
 
 const sha256 = input => createHash("sha256").update(input).digest("hex");
 
+const isHash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+function validPriceRow(row) {
+  return typeof row?.price === "string" && row.price.length > 0 && row.price.length <= 64 &&
+    typeof row.context === "string" && row.context.length <= 224 &&
+    Number.isSafeInteger(row.start) && row.start >= 0 && Number.isSafeInteger(row.index) &&
+    row.index >= row.start && row.context.startsWith(row.price, row.index - row.start) &&
+    sha256(row.context) === row.contextSha256;
+}
+
+export async function pinPriceEvidence(endpoint, preview) {
+  const targets = [...new Set(endpoint.searchParams.getAll("url"))];
+  if (!targets.length || targets.length > 5) throw new Error("Expected one to five public pricing pages.");
+  const hashes = [];
+  for (const target of targets) {
+    const page = await preview(target);
+    const info = page?.pricePreview;
+    if (page?.url !== target || !isHash(page?.sourceSha256) || !isHash(info?.evidenceSha256) ||
+        !Number.isInteger(info.distinctMentions) || info.distinctMentions < 1 || info.distinctMentions > 100 ||
+        !validPriceRow(info.sample)) {
+      throw new Error("No usable pricing evidence for one or more pages. Check each free preview before paying.");
+    }
+    hashes.push(info.evidenceSha256);
+  }
+  const existing = endpoint.searchParams.getAll("evidence");
+  if (existing.length && (existing.length > 1 || existing[0] !== hashes.join(","))) {
+    throw new Error("Price evidence changed. Preview again before paying.");
+  }
+  endpoint.searchParams.set("evidence", hashes.join(","));
+}
+
+export function verifyPriceEvidence(body, hashes, targets) {
+  if (body?.product !== "pricing-snapshot" || !Array.isArray(body.sources) || !Array.isArray(hashes) ||
+      !hashes.length || hashes.length > 5 || body.sources.length !== hashes.length ||
+      body.requestedSources !== hashes.length || (targets && targets.length !== hashes.length)) return false;
+  return body.sources.every((page, i) => {
+    const source = page?.source, rows = page?.priceEvidence;
+    if (!isHash(source?.sourceSha256) || !isHash(source.markdownSha256) ||
+        (targets && source.url !== targets[i]) || typeof page.markdown !== "string" ||
+        typeof page.markdownTruncated !== "boolean" || (!page.markdownTruncated && sha256(page.markdown) !== source.markdownSha256) ||
+        !Array.isArray(rows) || !rows.length || rows.length > 100 ||
+        !Array.isArray(page.priceMentions) || page.priceMentions.length !== rows.length ||
+        !rows.every((row, j) => validPriceRow(row) && row.price === page.priceMentions[j] &&
+          (page.markdownTruncated && row.start + row.context.length > page.markdown.length ||
+            page.markdown.startsWith(row.context, row.start)))) return false;
+    const tuples = rows.map(r => [r.price, r.index, r.start, r.contextSha256]);
+    return hashes[i] === page.evidenceSha256 && hashes[i] === sha256(JSON.stringify(tuples));
+  });
+}
+
 export function verifyGpuComparison(body, expected) {
   if (!body || !/^[0-9a-f]{64}$/.test(expected) || expected !== body.comparisonSha256) return false;
   const { edition, query, ranking, singleNode, benchmark, dailyIndex, provenance } = body;
@@ -367,10 +416,16 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
     throw new Error("The server did not confirm settlement. Do not retry an uncertain payment.");
   }
   const edition = endpoint.searchParams.get("edition");
+  if (endpoint.pathname === "/api/pricing-snapshot") {
+    receipt.previewEvidence = endpoint.searchParams.get("evidence")?.split(",") || [];
+  }
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     deliveryError ||= "Missing structured result";
   } else if (edition && edition !== body.edition) {
     deliveryError ||= "Delivered edition does not match preview";
+  } else if (endpoint.pathname === "/api/pricing-snapshot" &&
+      !verifyPriceEvidence(body, receipt.previewEvidence, [...new Set(endpoint.searchParams.getAll("url"))])) {
+    deliveryError ||= "Pricing evidence does not match the preview";
   } else if (endpoint.pathname === "/api/gpu-history") {
     try { decodeGpuArchive(body, edition); } catch { deliveryError ||= "GPU archive verification failed"; }
   } else if (endpoint.pathname === "/api/gpu-prices" &&
@@ -403,6 +458,9 @@ export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "
   if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
   endpoint = validateBaseUrl(endpoint);
   if (!Object.values(PRODUCTS).some(p => p.path === endpoint.pathname)) throw new Error("Unknown paid operation.");
+  if (endpoint.pathname === "/api/pricing-snapshot") {
+    await pinPriceEvidence(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
+  }
   const expectedComparison = endpoint.pathname.startsWith("/api/gpu-")
     ? checkGpuPreview(endpoint, await previewGpu(endpoint, fetchImpl)) : undefined;
   if (endpoint.pathname === "/api/weather") checkWeatherPreview(await previewWeather(endpoint, fetchImpl));
@@ -458,6 +516,7 @@ export async function main(argv = process.argv.slice(2)) {
   preview <url|market>
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
   audit gpu [same options, or --receipt <gpu-prices-receipt>] (read-only)
+  audit pricing-snapshot --receipt <file> (offline)
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
@@ -476,6 +535,18 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (mode === "audit" && action === "pricing-snapshot") {
+      if (args.length !== 2 || args[0] !== "--receipt") throw new Error("Use audit pricing-snapshot --receipt <file>.");
+      const { body, deliveryError, previewEvidence } = JSON.parse(await readFile(args[1], "utf8"));
+      if (deliveryError || !verifyPriceEvidence(body, previewEvidence)) {
+        throw new Error("Missing or invalid pricing evidence. Do not repurchase.");
+      }
+      console.log(JSON.stringify({ matchesSavedEvidence: true, pages: body.sources.map(row => ({
+        fetchedAt: row.source.fetchedAt, prices: row.priceEvidence.length, evidenceSha256: row.evidenceSha256,
+        fullMarkdownChecked: !row.markdownTruncated,
+      })) }, null, 2));
+      return;
+    }
     if (mode === "audit" && action === "gpu") {
       let body;
       if (args[0] === "--receipt") {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { open, readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkWeatherPreview, CLIENT_VERSION, finishPurchase, paymentPolicy, prices, unpackGpu } from "./agent-client.mjs";
+import { buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkWeatherPreview, CLIENT_VERSION, finishPurchase, paymentPolicy, pinPriceEvidence, prices, unpackGpu } from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
 
@@ -40,7 +40,11 @@ function callParams(baseUrl, action, urls, retainAccess = false) {
 }
 
 export async function inspectMcp(client, baseUrl, action, urls) {
-  const result = await client.callTool(callParams(baseUrl, action, urls, true));
+  return quoteMcp(client, callParams(baseUrl, action, urls, true));
+}
+
+async function quoteMcp(client, params) {
+  const result = await client.callTool(params);
   const body = result.structuredContent;
   if (result.isError && body?.x402Version === 2 && Array.isArray(body.accepts)) {
     return { status: 402, paymentRequired: body };
@@ -70,6 +74,14 @@ export async function payMcp(client, baseUrl, action, urls, {
       urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
     }
     const params = callParams(baseUrl, action, urls, true);
+    if (action === "pricing-snapshot") {
+      await pinPriceEvidence(expected, async url => {
+        const preview = await client.callTool({ name: "preview_page", arguments: { url } });
+        if (preview.isError) throw new Error("Page preview unavailable. No payment attempted.");
+        return preview.structuredContent;
+      });
+      params.arguments.evidence = expected.searchParams.get("evidence");
+    }
     if (action === "weather") {
       const preview = await client.callTool({ name: "preview_weather", arguments: params.arguments });
       if (preview.isError) throw new Error(preview.structuredContent?.error || "Weather preview unavailable.");
@@ -78,7 +90,7 @@ export async function payMcp(client, baseUrl, action, urls, {
     if (action === "page-watch-30d" && !receiptPath) throw new Error("Watch purchases require a private receipt file.");
     // Reserve durable, exclusive storage before allowing the wallet to sign.
     if (receiptPath) receiptFile = await open(receiptPath, "wx", 0o600);
-    const quote = await inspectMcp(client, baseUrl, action, urls);
+    const quote = await quoteMcp(client, structuredClone(params));
     checkPaymentResource(expected, quote.paymentRequired);
     const [{ x402Client }, { ExactEvmScheme }, { privateKeyToAccount }] = await Promise.all([
       import("@x402/core/client"), import("@x402/evm/exact/client"), import("viem/accounts"),
