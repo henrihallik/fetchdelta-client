@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.9.0";
+export const CLIENT_VERSION = "0.10.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -81,6 +81,12 @@ export function buildEndpoint(baseUrl, action, urls = []) {
       endpoint.searchParams.set(flag.slice(2), value);
     }
     return endpoint;
+  }
+  const tablePin = action === "resolve" && urls?.[1] === "--table-sha256";
+  if (tablePin) {
+    if (urls.length !== 3 || !isHash(urls[2])) throw new Error("Provide one table SHA-256 from the free preview.");
+    endpoint.searchParams.set("tableSha256", urls[2]);
+    urls = urls.slice(0, 1);
   }
   if (!Array.isArray(urls) || !urls.length || urls.length > product.maxUrls) {
     throw new Error(`${action} needs 1${product.maxUrls > 1 ? ` to ${product.maxUrls}` : ""} URL(s).`);
@@ -213,6 +219,27 @@ function validPriceRow(row) {
     sha256(row.context) === row.contextSha256;
 }
 
+export function verifyTables(page, expected) {
+  if (!isHash(expected) || expected !== page?.tableSha256 || page?.tablesTruncated !== false ||
+      !Array.isArray(page.tables) || !page.tables.length || !page.tables.every(t =>
+        typeof t?.caption === "string" && Array.isArray(t.rows) && t.rows.length &&
+        Number.isInteger(t.headerRows) && t.headerRows >= 0 && t.headerRows <= t.rows.length &&
+        t.rows.every(row => Array.isArray(row) && row.length && row.length === t.rows[0].length &&
+          row.every(c => c === null || typeof c === "string")))) return false;
+  return expected === sha256(JSON.stringify([false, page.tables.map(t => [t.caption, t.headerRows, t.rows])]));
+}
+
+export async function checkTablePin(endpoint, preview) {
+  const targets = endpoint.searchParams.getAll("url"), pins = endpoint.searchParams.getAll("tableSha256");
+  if (targets.length !== 1 || pins.length !== 1 || !isHash(pins[0])) throw new Error("Invalid table pin or URL.");
+  const page = await preview(targets[0]);
+  const info = page?.tablePreview;
+  if (page?.url !== targets[0] || info?.tableSha256 !== pins[0] || info.truncated !== false ||
+      !Number.isInteger(info.count) || info.count < 1 || !info.sample?.rows?.length) {
+    throw new Error("Tables missing, incomplete or changed. Preview again before paying.");
+  }
+}
+
 export async function pinPriceEvidence(endpoint, preview) {
   const targets = [...new Set(endpoint.searchParams.getAll("url"))];
   if (!targets.length || targets.length > 5) throw new Error("Expected one to five public pricing pages.");
@@ -225,7 +252,13 @@ export async function pinPriceEvidence(endpoint, preview) {
         !validPriceRow(info.sample)) {
       throw new Error("No usable pricing evidence for one or more pages. Check each free preview before paying.");
     }
-    hashes.push(info.evidenceSha256);
+    if (page.tablePreview?.count && !page.tablePreview.truncated) {
+      if (!isHash(page.tablePreview.tableSha256) ||
+          info.combinedSha256 !== sha256(JSON.stringify([info.evidenceSha256, page.tablePreview.tableSha256]))) {
+        throw new Error("Invalid price and table checksum. Preview again before paying.");
+      }
+      hashes.push(info.combinedSha256);
+    } else hashes.push(info.evidenceSha256);
   }
   const existing = endpoint.searchParams.getAll("evidence");
   if (existing.length && (existing.length > 1 || existing[0] !== hashes.join(","))) {
@@ -249,7 +282,10 @@ export function verifyPriceEvidence(body, hashes, targets) {
           (page.markdownTruncated && row.start + row.context.length > page.markdown.length ||
             page.markdown.startsWith(row.context, row.start)))) return false;
     const tuples = rows.map(r => [r.price, r.index, r.start, r.contextSha256]);
-    return hashes[i] === page.evidenceSha256 && hashes[i] === sha256(JSON.stringify(tuples));
+    if (page.evidenceSha256 !== sha256(JSON.stringify(tuples))) return false;
+    if (hashes[i] === page.evidenceSha256) return true;
+    return hashes[i] === page.combinedSha256 && verifyTables(page, page.tableSha256) &&
+      hashes[i] === sha256(JSON.stringify([page.evidenceSha256, page.tableSha256]));
   });
 }
 
@@ -416,6 +452,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
     throw new Error("The server did not confirm settlement. Do not retry an uncertain payment.");
   }
   const edition = endpoint.searchParams.get("edition");
+  if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("tableSha256")) {
+    receipt.previewTableSha256 = endpoint.searchParams.get("tableSha256");
+  }
   if (endpoint.pathname === "/api/pricing-snapshot") {
     receipt.previewEvidence = endpoint.searchParams.get("evidence")?.split(",") || [];
   }
@@ -423,6 +462,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
     deliveryError ||= "Missing structured result";
   } else if (edition && edition !== body.edition) {
     deliveryError ||= "Delivered edition does not match preview";
+  } else if (receipt.previewTableSha256 && (body.url !== endpoint.searchParams.get("url") ||
+      !verifyTables(body, receipt.previewTableSha256))) {
+    deliveryError ||= "Tables do not match the preview";
   } else if (endpoint.pathname === "/api/pricing-snapshot" &&
       !verifyPriceEvidence(body, receipt.previewEvidence, [...new Set(endpoint.searchParams.getAll("url"))])) {
     deliveryError ||= "Pricing evidence does not match the preview";
@@ -458,6 +500,9 @@ export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "
   if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
   endpoint = validateBaseUrl(endpoint);
   if (!Object.values(PRODUCTS).some(p => p.path === endpoint.pathname)) throw new Error("Unknown paid operation.");
+  if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("tableSha256")) {
+    await checkTablePin(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
+  }
   if (endpoint.pathname === "/api/pricing-snapshot") {
     await pinPriceEvidence(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
   }
@@ -517,6 +562,8 @@ export async function main(argv = process.argv.slice(2)) {
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
   audit gpu [same options, or --receipt <gpu-prices-receipt>] (read-only)
   audit pricing-snapshot --receipt <file> (offline)
+  audit tables --receipt <pinned-resolve-receipt> (offline)
+  inspect|pay resolve <url> [--table-sha256 <hash-from-preview>] [--receipt <file>]
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
@@ -535,14 +582,22 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (mode === "audit" && action === "tables") {
+      if (args.length !== 2 || args[0] !== "--receipt") throw new Error("Use audit tables --receipt <file>.");
+      const { body, deliveryError, previewTableSha256 } = JSON.parse(await readFile(args[1], "utf8"));
+      if (deliveryError || !verifyTables(body, previewTableSha256)) throw new Error("Invalid table evidence. Do not repurchase.");
+      console.log(JSON.stringify({ matchesSavedTables: true, tables: body.tables.length, tableSha256: previewTableSha256 }));
+      return;
+    }
     if (mode === "audit" && action === "pricing-snapshot") {
       if (args.length !== 2 || args[0] !== "--receipt") throw new Error("Use audit pricing-snapshot --receipt <file>.");
       const { body, deliveryError, previewEvidence } = JSON.parse(await readFile(args[1], "utf8"));
       if (deliveryError || !verifyPriceEvidence(body, previewEvidence)) {
         throw new Error("Missing or invalid pricing evidence. Do not repurchase.");
       }
-      console.log(JSON.stringify({ matchesSavedEvidence: true, pages: body.sources.map(row => ({
+      console.log(JSON.stringify({ matchesSavedEvidence: true, pages: body.sources.map((row, i) => ({
         fetchedAt: row.source.fetchedAt, prices: row.priceEvidence.length, evidenceSha256: row.evidenceSha256,
+        tablesChecked: row.combinedSha256 === previewEvidence[i],
         fullMarkdownChecked: !row.markdownTruncated,
       })) }, null, 2));
       return;
