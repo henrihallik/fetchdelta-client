@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.6.2";
+export const CLIENT_VERSION = "0.7.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -45,6 +45,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
       const valid = key === "edition" ? /^[a-f0-9]{64}$/.test(value) : action === "gpu-prices" && (
         (key === "model" && /^[a-z0-9][a-z0-9-]{0,47}$/i.test(value)) ||
         (key === "market" && ["spot", "on_demand"].includes(value)) ||
+        (key === "placement" && ["any", "single_node"].includes(value)) ||
         (["gpus", "minVram", "hours"].includes(key) && /^[1-9]\d{0,3}$/.test(value) &&
           Number(value) <= (key === "hours" ? 8760 : 1024)));
       if (!urls[i].startsWith("--") || !valid || endpoint.searchParams.has(key)) throw new Error("Invalid or repeated GPU option.");
@@ -165,6 +166,20 @@ export async function previewGpu(endpoint, fetchImpl = fetch) {
   }));
 }
 
+function matchesGpuWorkload(endpoint, result, rows) {
+  const params = endpoint.searchParams;
+  const q = result.query;
+  const placement = params.get("placement") ?? "any";
+  return q?.model === (params.get("model") ?? "h100").toLowerCase() &&
+    q.gpus === Number(params.get("gpus") ?? 1) && q.hours === Number(params.get("hours") ?? 24) &&
+    q.market === (params.get("market") ?? "on_demand") &&
+    q.minVram === (params.has("minVram") ? Number(params.get("minVram")) : null) &&
+    q.placement === placement && Array.isArray(rows) && rows.length > 0 &&
+    rows.every(row => row?.market === q.market && row.vramGb >= (q.minVram ?? 0) &&
+      Number.isInteger(row.unitGpus) && row.unitGpus > 0 && row.units === Math.ceil(q.gpus / row.unitGpus) &&
+      (placement !== "single_node" || row.units === 1));
+}
+
 export function checkGpuPreview(endpoint, preview) {
   const pinned = endpoint.searchParams.get("edition");
   if (!/^[a-f0-9]{64}$/.test(preview?.edition) || (pinned && pinned !== preview.edition)) {
@@ -172,6 +187,9 @@ export function checkGpuPreview(endpoint, preview) {
   }
   if (endpoint.pathname === "/api/gpu-prices" && (preview.comparisonAvailable !== true || !(preview.providers >= 2))) {
     throw new Error("Fewer than two matching GPU providers.");
+  }
+  if (endpoint.pathname === "/api/gpu-prices" && !matchesGpuWorkload(endpoint, preview, preview.sample)) {
+    throw new Error("GPU preview does not match the requested workload.");
   }
   if (endpoint.pathname === "/api/gpu-history" && (preview.archive?.format !== "fetchdelta.gpu.v1" ||
       !/^[a-f0-9]{64}$/.test(preview.archive?.sha256) || !(preview.coverage?.weeklyRows > 0))) {
@@ -284,6 +302,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError) {
     deliveryError ||= "Delivered edition does not match preview";
   } else if (endpoint.pathname === "/api/gpu-history") {
     try { decodeGpuArchive(body, edition); } catch { deliveryError ||= "GPU archive verification failed"; }
+  } else if (endpoint.pathname === "/api/gpu-prices" &&
+      (!matchesGpuWorkload(endpoint, body, body.ranking) || body.providers < 2 || body.ranking.length !== body.providers)) {
+    deliveryError ||= "GPU comparison does not match the requested workload";
   } else if (endpoint.pathname === "/api/page-watch-30d" &&
       (typeof body.access?.token !== "string" || !/^[0-9a-f]{64}$/i.test(body.access.token))) {
     deliveryError ||= "Paid watch response has no valid access token";
@@ -360,7 +381,7 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`FetchDelta client ${CLIENT_VERSION} (Node.js 22+)
   discover
   preview <url|market>
-  preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80]
+  preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)

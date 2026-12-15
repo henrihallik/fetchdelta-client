@@ -129,7 +129,7 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`FetchDelta MCP client ${CLIENT_VERSION} (Node.js 22+)
   tools
   preview <url|market>
-  preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80]
+  preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)

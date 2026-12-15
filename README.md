@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.6.2
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.7.0
 npx --no-install fetchdelta --help
 ```
 
@@ -103,7 +103,7 @@ For [weekly H100 history](https://fetchdelta.com/api/gpu-prices/preview?model=h1
 
 The weekly series comes from [GetDeploying GPU rental price history](https://getdeploying.com/dataset/gpu-prices) ([weekly JSON](https://getdeploying.com/dataset/gpu-prices/weekly.json)). A single source supplies rates for each edition: [United Compute GPU Price Tracker](https://unitedcompute.ai/gpu-price-tracker) ([offer data](https://github.com/United-Compute/gpu-price-tracker)), or [GPU Economy](https://gpueconomy.com/prices.json) ([specs](https://gpueconomy.com/gpus.json)) as fallback. United Compute estimates use fresh in-stock datacenter offers at the source timestamp, before VAT. Excludes resellers, community hosts and GPU partitions. Multi-GPU rates bill every GPU in the unit. All sources are [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). FetchDelta filters, groups, ranks and derives analytics. Keep the edition's attribution and provider links with shared data. No endorsement.
 
-- `gpu-prices` compares the cheapest matching rate per provider, ranked by whole-unit cost. Options: `--model h100` (family or variant), `--gpus 1` (1-1024 concurrent GPUs), `--hours 24` (1-8760), `--market on_demand` or `spot`, and optional `--minVram 80` (GB per GPU). Per-GPU rates assume linear scaling; node prices bill all GPUs on a node. Variants can differ in performance. The source rate snapshot must be less than 14 days old, weekly data under four days old. Spot instances may be interrupted. Verify capacity, configurations, taxes and add-ons separately.
+- `gpu-prices` compares the cheapest matching rate per provider, ranked by whole-unit cost. Options: `--model h100` (family or variant), `--gpus 1` (1-1024 concurrent GPUs), `--hours 24` (1-8760), `--market on_demand` or `spot`, and optional `--minVram 80` (GB per GPU). Use `--placement single_node` to require one listed unit. Check `singleNodeProviders` before paying. For multiple GPUs, `--placement any` (default) also includes `singleNode.ranking` when available and `singleNode.premiumUsd` above the cheapest unrestricted estimate. Per-GPU rates assume linear scaling; node prices bill all GPUs on a node. Verify interconnect separately. Variants can differ in performance. The source rate snapshot must be less than 14 days old, weekly data under four days old. Spot instances may be interrupted. Verify capacity, configurations, taxes and add-ons separately.
 - `gpu-history` delivers a JSON dataset with source information, column names (`columns`), weekly arrays (`rows`), benchmarks and rate objects (`rates`). It includes spot spreads, reservation break-even utilization and exact 4/13/26/52-week trends. Comparisons need three or more providers on each side. Missing comparisons are null. The latest week can change. Coverage varies by model. No model or workload options.
 
 Both CLI buyers check coverage and pin the preview edition before signing. An optional `--edition <hash>` restricts the request to a specific edition. Check your own saved editions to avoid repeat purchases. With an explicitly authorized budget, use either client:
