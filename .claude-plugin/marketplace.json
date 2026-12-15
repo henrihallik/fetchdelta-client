@@ -1,0 +1,13 @@
+{
+  "name": "fetchdelta-tools",
+  "owner": {
+    "name": "FetchDelta"
+  },
+  "plugins": [
+    {
+      "name": "fetchdelta",
+      "source": "./",
+      "description": "Compare GPU rental costs, find weather windows, research x402 demand and extract public price tables. Free previews; purchases need separate USDC authorization."
+    }
+  ]
+}

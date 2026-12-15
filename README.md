@@ -24,6 +24,27 @@ The [skill index](https://fetchdelta.com/.well-known/agent-skills/index.json) co
 
 With the Vercel skills CLI, list without installing: `npx skills add https://fetchdelta.com --list`. The guides also live in the public GitHub repository under `skills/`. No scripts are embedded in them.
 
+### Install the guides as one plugin
+
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/plugin-v1.0.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+
+With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
+
+```sh
+codex plugin marketplace add henrihallik/fetchdelta-client --ref plugin-v1.0.0
+codex plugin list --marketplace fetchdelta-tools --available --json
+codex plugin add fetchdelta@fetchdelta-tools
+```
+
+In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
+
+```text
+/plugin marketplace add henrihallik/fetchdelta-client
+/plugin install fetchdelta@fetchdelta-tools
+```
+
+Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview is one example, not the cheapest provider.
+
 ## Evaluate Without Paying
 
 ```sh
