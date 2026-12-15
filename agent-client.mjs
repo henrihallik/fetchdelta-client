@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.6.1";
+export const CLIENT_VERSION = "0.6.2";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -201,6 +201,7 @@ export function decodeGpuArchive(body, expected = body?.edition) {
 export async function unpackGpu(receiptPath, outputPath) {
   if (!receiptPath || !outputPath) throw new Error("Use unpack <receipt-file> <new-json-file>.");
   const receipt = JSON.parse(await readFile(receiptPath, "utf8"));
+  if (receipt.deliveryError) throw new Error("Receipt records a delivery error. Keep it for review; do not repurchase.");
   const data = decodeGpuArchive(receipt.body);
   const file = await open(outputPath, "wx", 0o600);
   try {
@@ -268,7 +269,42 @@ export function checkPaymentResource(expected, paymentRequired) {
   }
 }
 
-export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "eip155:8453", fetchImpl = fetch }) {
+// A successful settlement and a usable result are separate facts. Preserve
+// the private receipt even if the returned edition, archive or token is bad.
+export async function finishPurchase(endpoint, receipt, file, deliveryError) {
+  const { payment, body } = receipt;
+  const tx = payment?.transaction;
+  if (payment?.success !== true || typeof tx !== "string" || !/^0x[0-9a-f]{64}$/i.test(tx)) {
+    throw new Error("The server did not confirm settlement. Do not retry an uncertain payment.");
+  }
+  const edition = endpoint.searchParams.get("edition");
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    deliveryError ||= "Missing structured result";
+  } else if (edition && edition !== body.edition) {
+    deliveryError ||= "Delivered edition does not match preview";
+  } else if (endpoint.pathname === "/api/gpu-history") {
+    try { decodeGpuArchive(body, edition); } catch { deliveryError ||= "GPU archive verification failed"; }
+  } else if (endpoint.pathname === "/api/page-watch-30d" &&
+      (typeof body.access?.token !== "string" || !/^[0-9a-f]{64}$/i.test(body.access.token))) {
+    deliveryError ||= "Paid watch response has no valid access token";
+  }
+  if (deliveryError) {
+    receipt.deliveryError = deliveryError;
+    if (edition) receipt.expectedEdition = edition;
+  }
+  if (file) {
+    try {
+      await file.writeFile(JSON.stringify(receipt, null, 2) + "\n");
+      await file.sync();
+    } catch {
+      throw new Error(`Could not save the receipt for transaction ${tx}. Do not repurchase.`);
+    }
+  }
+  if (deliveryError) throw new Error(`${deliveryError}. Transaction ${tx}. Do not repurchase.`);
+  return receipt;
+}
+
+export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "eip155:8453", fetchImpl = fetch, receiptPath }) {
   if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
   endpoint = validateBaseUrl(endpoint);
   if (!Object.values(PRODUCTS).some(p => p.path === endpoint.pathname)) throw new Error("Unknown paid operation.");
@@ -284,14 +320,22 @@ export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "
     .registerPolicy(paymentPolicy(maxUsdc, network))
     .onBeforePaymentCreation(({ paymentRequired }) => checkPaymentResource(endpoint, paymentRequired));
   const paidFetch = wrapFetchWithPayment(fetchImpl, wallet);
-  const response = await paidFetch(endpoint, {
-    headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(90000),
-  });
-  const body = await readJsonResponse(response);
-  const payment = decodeHeader(response.headers.get("PAYMENT-RESPONSE"));
-  if (!payment?.success || !payment.transaction) throw new Error("The server did not confirm a settled payment.");
-  if (endpoint.pathname === "/api/gpu-history") decodeGpuArchive(body, endpoint.searchParams.get("edition"));
-  return { status: response.status, payment, body };
+  const file = receiptPath ? await open(receiptPath, "wx", 0o600) : null;
+  try {
+    const response = await paidFetch(endpoint, {
+      headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(90000),
+    });
+    let payment;
+    try { payment = decodeHeader(response.headers.get("PAYMENT-RESPONSE")); } catch {
+      throw new Error("Invalid settlement header. Do not retry an uncertain payment.");
+    }
+    if (!response.ok && !payment?.success) return await readJsonResponse(response);
+    const body = await response.json().catch(() => null);
+    return await finishPurchase(endpoint, { status: response.status, payment, body }, file,
+      response.ok ? undefined : "Delivery returned HTTP " + response.status);
+  } finally {
+    await file?.close();
+  }
 }
 
 export async function pollWatch(receipt, baseUrl, fetchImpl = fetch) {
@@ -310,7 +354,6 @@ export async function pollWatch(receipt, baseUrl, fetchImpl = fetch) {
 }
 
 export async function main(argv = process.argv.slice(2)) {
-  let receiptFile;
   try {
     const [mode, action, ...args] = argv;
     if (!mode || mode === "--help" || mode === "-h") {
@@ -377,25 +420,18 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     if (action === "page-watch-30d" && !receiptPath) throw new Error("Watch purchases require --receipt <file> to retain your access token.");
     if (action === "gpu-history" && !receiptPath) throw new Error("Dataset purchases require --receipt <file> to retain the archive.");
     if (!process.env.EVM_PRIVATE_KEY) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
-    // Reserve the receipt before paying so an existing file cannot be overwritten after settlement.
-    if (receiptPath) receiptFile = await open(receiptPath, "wx", 0o600);
     const receipt = await payForRequest(endpoint, {
+      receiptPath,
       privateKey: process.env.EVM_PRIVATE_KEY,
       maxUsdc: process.env.MAX_PAYMENT_USDC || PRODUCTS[action].price,
       network: process.env.PAYMENT_NETWORK || "eip155:8453",
     });
-    if (receiptFile) {
-      await receiptFile.writeFile(JSON.stringify(receipt, null, 2) + "\n");
-      await receiptFile.sync();
-    }
     const { access, ...body } = receipt.body;
     if (action === "gpu-history") delete body.archive.data;
     console.log(JSON.stringify({ ...receipt, body, ...(receiptPath ? { receiptFile: receiptPath } : {}) }, null, 2));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
-  } finally {
-    await receiptFile?.close();
   }
 }
 

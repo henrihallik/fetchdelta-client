@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.6.1
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.6.2
 npx --no-install fetchdelta --help
 ```
 
@@ -114,7 +114,7 @@ fetchdelta pay gpu-history --receipt gpu.json
 fetchdelta unpack gpu.json history.json
 ```
 
-The last command runs offline. Both commands involving files create new owner-only files and refuse overwrites. The receipt contains `body.archive.data` (base64 gzip). The client verifies `archive.sha256` over compressed bytes and `body.edition` over the decoded JSON. JavaScript HTTP buyers must store the result themselves and can call `decodeGpuArchive(receipt.body)` to obtain the JSON bytes.
+The last command runs offline. Both commands involving files create new owner-only files and refuse overwrites. The receipt contains `body.archive.data` (base64 gzip). The client verifies `archive.sha256` over compressed bytes and `body.edition` over the decoded JSON. JavaScript HTTP buyers can use `receiptPath` and call `decodeGpuArchive(receipt.body)` to obtain the JSON bytes.
 
 ## Weather Windows
 
@@ -148,7 +148,7 @@ npx --no-install fetchdelta poll watch.json
 
 Watch purchases require a new receipt file. It is created with owner-only permissions and never overwrites an existing receipt. The receipt contains a private bearer token; keep it out of logs and version control. Polling does not pay and sends the token only to the configured API origin. Watches check daily for 30 days, not in real time.
 
-An interrupted response or uncertain settlement is not permission to retry a purchase. Retain any transaction evidence and [report the problem](https://github.com/henrihallik/fetchdelta-client/issues) without posting keys or receipts.
+An interrupted response or uncertain settlement is not permission to retry a purchase. With `--receipt`, a confirmed transaction with a failed delivery check is saved privately with `deliveryError`. The client still fails the command; do not treat that file as valid data. An empty reserved file alone cannot prove whether a payment happened. Retain transaction evidence and [report the problem](https://github.com/henrihallik/fetchdelta-client/issues) without posting keys or receipts.
 
 ## JavaScript
 
@@ -168,7 +168,7 @@ const receipt = await payForRequest(endpoint, {
 });
 ```
 
-Programmatic watch buyers must securely persist the returned receipt themselves before relying on polling. `payForRequest` does not write files. The CLI enforces receipt storage for watch purchases.
+Pass `receiptPath` to `payForRequest` to reserve a new owner-only file before signing. Without this option, JavaScript HTTP buyers must securely persist the returned receipt themselves. The CLI requires receipt storage for watch and GPU history purchases.
 
 ## FetchDelta MCP Tools
 

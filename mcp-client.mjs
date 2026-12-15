@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { open, readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkWeatherPreview, CLIENT_VERSION, decodeGpuArchive, paymentPolicy, prices, unpackGpu } from "./agent-client.mjs";
+import { buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkWeatherPreview, CLIENT_VERSION, finishPurchase, paymentPolicy, prices, unpackGpu } from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
 
@@ -89,24 +89,18 @@ export async function payMcp(client, baseUrl, action, urls, {
     // Exactly one signed attempt. A lost response must not trigger a new purchase.
     const result = await client.callTool(params, undefined, { timeout: 90000 });
     const payment = result._meta?.["x402/payment-response"];
-    if (result.isError || !payment?.success || !payment.transaction) {
-      throw new Error("MCP purchase did not confirm settlement. Do not blindly retry an uncertain payment.");
-    }
-    const body = result.structuredContent;
-    if (!body || typeof body !== "object") throw new Error("The paid tool returned no structured result.");
+    const structured = result.structuredContent;
+    const valid = structured && typeof structured === "object" && !Array.isArray(structured);
+    const { access: ignoredAccess, ...body } = valid ? structured : {};
     const access = result._meta?.[watchAccessMeta];
-    if (action === "page-watch-30d" && !/^[0-9a-f]{64}$/i.test(String(access?.token || ""))) {
-      throw new Error("Paid watch response has no access token. Retain transaction evidence and contact support without repurchasing.");
-    }
     const receipt = { status: 200, payment, body: { ...body, ...(access ? { access } : {}) } };
     if (action === "gpu-history") {
+      body.archive = { ...body.archive };
+      delete body.archive.data;
       receipt.body.archive = { ...body.archive, data: result._meta?.["com.fetchdelta/gpu-archive"] };
-      decodeGpuArchive(receipt.body, expected.searchParams.get("edition"));
     }
-    if (receiptFile) {
-      await receiptFile.writeFile(JSON.stringify(receipt, null, 2) + "\n");
-      await receiptFile.sync();
-    }
+    await finishPurchase(expected, receipt, receiptFile,
+      result.isError ? "Paid MCP tool returned an error" : valid ? undefined : "Missing structured result");
     return { status: 200, payment, body, ...(receiptPath ? { receiptFile: receiptPath } : {}) };
   } finally {
     await receiptFile?.close();
