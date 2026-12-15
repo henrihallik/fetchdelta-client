@@ -118,6 +118,8 @@ The last command runs offline. Both commands involving files create new owner-on
 
 ## Weather Windows
 
+The city index also accepts selected local spellings. Compare [Seoul in Korean](https://fetchdelta.com/api/weather/preview?city=%EC%84%9C%EC%9A%B8&country=KR) and [Seoul in English](https://fetchdelta.com/api/weather/preview?city=Seoul&country=KR) for free. Use ordinary Unicode text in the CLI or MCP and encode query parameters once in HTTP. Check the returned city, country and time zone, especially with alternate spellings. Try the English name or coordinates if no match is available.
+
 The [free current-hour forecast](https://fetchdelta.com/api/weather/preview?city=Tallinn) includes issue time, station, distance and coverage. Use `--city "New York" --country US`, `--lat 59.44 --lon 24.75` or `--station EETN` with either CLI. The city index covers selected cities and capitals. Where multiple entries match, preview shows the largest. Both clients stop before signing until you narrow it to one match. Confirm the location before authorizing a purchase.
 
 For example, with explicit budget authorization: `fetchdelta pay weather --city Tallinn --durationHours 3 --maxPrecipPct 20 --maxWindKph 15 --minTempC 5`. This purchases the next 48 full UTC hours plus every contiguous interval meeting all limits for at least three hours. `--maxTempC` is optional. Defaults: two hours, at most 25% hourly precipitation probability and 20 km/h wind, no temperature limits. A forecast may have no matching windows. Hourly probabilities do not describe the probability across an entire window.
