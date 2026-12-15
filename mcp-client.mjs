@@ -55,11 +55,12 @@ export async function payMcp(client, baseUrl, action, urls, {
   try {
     if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
     const expected = buildEndpoint(baseUrl, action, urls);
+    let expectedComparison;
     if (action === "gpu-history" && !receiptPath) throw new Error("Dataset purchases require a private receipt file.");
     if (action.startsWith("gpu-")) {
       const preview = await client.callTool({ name: "preview_gpu", arguments: Object.fromEntries(expected.searchParams) });
       if (preview.isError) throw new Error(preview.structuredContent?.error || "GPU preview unavailable.");
-      checkGpuPreview(expected, preview.structuredContent);
+      expectedComparison = checkGpuPreview(expected, preview.structuredContent);
       urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
     }
     if (action.startsWith("x402-")) {
@@ -100,8 +101,8 @@ export async function payMcp(client, baseUrl, action, urls, {
       receipt.body.archive = { ...body.archive, data: result._meta?.["com.fetchdelta/gpu-archive"] };
     }
     await finishPurchase(expected, receipt, receiptFile,
-      result.isError ? "Paid MCP tool returned an error" : valid ? undefined : "Missing structured result");
-    return { status: 200, payment, body, ...(receiptPath ? { receiptFile: receiptPath } : {}) };
+      result.isError ? "Paid MCP tool returned an error" : valid ? undefined : "Missing structured result", expectedComparison);
+    return { ...receipt, body, ...(receiptPath ? { receiptFile: receiptPath } : {}) };
   } finally {
     await receiptFile?.close();
   }

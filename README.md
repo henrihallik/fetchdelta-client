@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.7.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.8.0
 npx --no-install fetchdelta --help
 ```
 
@@ -86,6 +86,26 @@ curl -fsS https://fetchdelta.com/a2a -H 'Content-Type: application/json' -H 'A2A
 ## GPU Rental Data
 
 The [free sample](https://fetchdelta.com/api/gpu-prices/preview) includes one rate, provider count, model IDs, dated sources, a weekly benchmark where supported, coverage, edition and archive metadata. Check dates before purchase. Neither product rents GPUs or confirms capacity.
+
+### Verify a rate without paying
+
+```sh
+npx --no-install fetchdelta audit gpu --model h100-sxm --gpus 8 --hours 24 --placement single_node
+```
+
+For a United Compute edition this checks the free sample against the exact public GitHub file, not just its latest revision. No wallet or installed dependencies are needed with the standalone Node client. After a purchase with either client, use `fetchdelta audit gpu --receipt <file>` on a saved GPU comparison to check every returned row and any one-node alternatives. The receipt is read locally. The only external request in receipt mode is an unsigned GET to the public GitHub blob API. Missing files, other sources or GitHub rate limits can prevent an audit. Never repeat a purchase to fix an audit.
+
+The free preview commits to one comparison with `comparisonSha256`. Both clients check it automatically, without contacting GitHub, and retain `previewComparisonSha256` in the receipt. To reproduce it with Node:
+
+```js
+import { createHash } from "node:crypto";
+const { edition, query, ranking, singleNode, benchmark, dailyIndex, provenance } = result;
+const bytes = JSON.stringify([edition, query, ranking, singleNode, benchmark, dailyIndex, provenance.offersFile?.sha256 ?? null]);
+const sha256 = createHash("sha256").update(bytes).digest("hex");
+if (sha256 !== preview.comparisonSha256 || sha256 !== result.comparisonSha256) throw Error("Comparison mismatch");
+```
+
+Use the original JSON key order, ECMAScript numbers and UTF-8 without a trailing newline. A match is a consistency check, not a signature, a payment record or evidence of complete coverage. For source verification, `provenance.offersFile` gives a byte count, SHA-256 and Git blob URL. Retrieve raw bytes with `Accept: application/vnd.github.raw+json`, match `instance` to `offer_id` and recompute whole-unit costs. This checks listed rates, not live capacity, weekly history or daily indexes.
 
 Try a [fixed example of the unpacked JSON](https://fetchdelta.com/samples/gpu-history.json) without installing a client or using a wallet. It covers three H100 billing types in the week of 2026-12-07 and one separate dated eight-GPU rate. This extract has `sample: true`, not a live quote or receipt. It predates the optional daily indexes. Use only a fresh preview to pin an edition.
 

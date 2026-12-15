@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.7.0";
+export const CLIENT_VERSION = "0.8.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -191,14 +191,85 @@ export function checkGpuPreview(endpoint, preview) {
   if (endpoint.pathname === "/api/gpu-prices" && !matchesGpuWorkload(endpoint, preview, preview.sample)) {
     throw new Error("GPU preview does not match the requested workload.");
   }
+  if (endpoint.pathname === "/api/gpu-prices" && !/^[a-f0-9]{64}$/.test(preview.comparisonSha256)) {
+    throw new Error("GPU comparison checksum unavailable.");
+  }
   if (endpoint.pathname === "/api/gpu-history" && (preview.archive?.format !== "fetchdelta.gpu.v1" ||
       !/^[a-f0-9]{64}$/.test(preview.archive?.sha256) || !(preview.coverage?.weeklyRows > 0))) {
     throw new Error("GPU history unavailable.");
   }
   endpoint.searchParams.set("edition", preview.edition);
+  if (endpoint.pathname === "/api/gpu-prices") return preview.comparisonSha256;
 }
 
 const sha256 = input => createHash("sha256").update(input).digest("hex");
+
+export function verifyGpuComparison(body, expected) {
+  if (!body || !/^[0-9a-f]{64}$/.test(expected) || expected !== body.comparisonSha256) return false;
+  const { edition, query, ranking, singleNode, benchmark, dailyIndex, provenance } = body;
+  return expected === sha256(JSON.stringify([edition, query, ranking, singleNode, benchmark, dailyIndex, provenance?.offersFile?.sha256 ?? null]));
+}
+
+// Reconcile only the supplied rows, not unseen competitors or live capacity.
+export function verifyGpuOffers(body, bytes) {
+  const file = body?.provenance?.offersFile;
+  if (!file || file.bytes !== bytes.length || file.sha256 !== sha256(bytes)) throw new Error("GPU source checksum mismatch.");
+  const feed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  if (feed.schema_version !== 2 || !Array.isArray(feed.offers) ||
+      new Date(feed.exported_at).toISOString() !== body.pricesAsOf) throw new Error("GPU source revision mismatch.");
+  const offers = new Map(feed.offers.map(p => [p.offer_id, p]));
+  const { gpus, hours, market } = body.query;
+  const rows = body.ranking ?? body.sample;
+  const oneNode = body.singleNode?.ranking ?? [];
+  if (!Array.isArray(rows) || !rows.length || !Array.isArray(oneNode)) throw new Error("No GPU rows to check.");
+  for (const row of [...rows, ...oneNode]) {
+    const p = offers.get(row.instance);
+    if (!p || p.currency !== "USD" || p.pricing !== market || row.market !== market ||
+        p.fresh !== true || p.in_stock !== true || p.reseller !== false || p.via !== null ||
+        p.cloud_type !== "datacenter" || !p.price_per_hour || p.gpu_id.includes("-mig-")) {
+      throw new Error("GPU offer absent or ineligible in source.");
+    }
+    const model = p.gpu_id.replace(/-\d+gb$/, "").replace(/^(a100|v100)-(pcie|sxm)$/, "$1-$2-" + p.vram_gb);
+    const units = Math.ceil(gpus / p.gpu_count);
+    const rate = Number((p.gpu_count * p.price_per_hour).toFixed(8));
+    if (row.providerId !== p.provider_id || row.provider !== p.provider_name ||
+        row.sourceUrl !== new URL(p.provider_url).href || row.confirmedAt !== new Date(p.checked_at).toISOString() ||
+        row.region !== (p.regions.length === 1 ? p.regions[0].id : null) ||
+        row.model !== model || row.vramGb !== p.vram_gb || row.unitGpus !== p.gpu_count ||
+        row.usdPerGpuHour !== p.price_per_hour || row.unitUsdPerHour !== rate ||
+        row.units !== units || row.billedGpus !== units * p.gpu_count ||
+        row.totalUsd !== Number((units * rate * hours).toFixed(6))) throw new Error("GPU row differs from source or cost calculation.");
+  }
+  return { edition: body.edition, pricesAsOf: body.pricesAsOf, sourceSha256: file.sha256,
+    rowsChecked: rows.length, alternativeRowsChecked: oneNode.length,
+    scope: "Supplied United Compute offers and workload costs only; not ranking completeness, history, payment or availability." };
+}
+
+// Never fetch an arbitrary URL from a receipt or preview, or send a wallet.
+export async function auditGpu(body, fetchImpl = fetch) {
+  const file = body?.provenance?.offersFile;
+  const prefix = "https://api.github.com/repos/United-Compute/gpu-price-tracker/git/blobs/";
+  if (!file || typeof file.blobUrl !== "string" || !file.blobUrl.startsWith(prefix) ||
+      !/^[0-9a-f]{40}$/.test(file.blobUrl.slice(prefix.length)) || !Number.isSafeInteger(file.bytes) ||
+      file.bytes < 1 || file.bytes > 7500000 || !/^[0-9a-f]{64}$/.test(file.sha256)) {
+    throw new Error("No supported United Compute file for this edition.");
+  }
+  const response = await fetchImpl(file.blobUrl, { headers: { accept: "application/vnd.github.raw+json" },
+    redirect: "error", signal: AbortSignal.timeout(30000) });
+  if (response.status !== 200 || !response.body) {
+    await response.body?.cancel();
+    throw new Error("GPU source unavailable: HTTP " + response.status);
+  }
+  const bytes = new Uint8Array(file.bytes);
+  let offset = 0;
+  for await (const chunk of response.body) {
+    if (offset + chunk.length > bytes.length) throw new Error("GPU source larger than expected.");
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return verifyGpuOffers(body, bytes.subarray(0, offset));
+}
+
 export function decodeGpuArchive(body, expected = body?.edition) {
   const archive = body?.archive;
   if (!archive || archive.format !== "fetchdelta.gpu.v1" || archive.encoding !== "gzip+base64" ||
@@ -289,7 +360,7 @@ export function checkPaymentResource(expected, paymentRequired) {
 
 // A successful settlement and a usable result are separate facts. Preserve
 // the private receipt even if the returned edition, archive or token is bad.
-export async function finishPurchase(endpoint, receipt, file, deliveryError) {
+export async function finishPurchase(endpoint, receipt, file, deliveryError, expectedComparison) {
   const { payment, body } = receipt;
   const tx = payment?.transaction;
   if (payment?.success !== true || typeof tx !== "string" || !/^0x[0-9a-f]{64}$/i.test(tx)) {
@@ -305,10 +376,13 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError) {
   } else if (endpoint.pathname === "/api/gpu-prices" &&
       (!matchesGpuWorkload(endpoint, body, body.ranking) || body.providers < 2 || body.ranking.length !== body.providers)) {
     deliveryError ||= "GPU comparison does not match the requested workload";
+  } else if (endpoint.pathname === "/api/gpu-prices" && !verifyGpuComparison(body, expectedComparison)) {
+    deliveryError ||= "GPU comparison checksum differs from the preview";
   } else if (endpoint.pathname === "/api/page-watch-30d" &&
       (typeof body.access?.token !== "string" || !/^[0-9a-f]{64}$/i.test(body.access.token))) {
     deliveryError ||= "Paid watch response has no valid access token";
   }
+  if (expectedComparison) receipt.previewComparisonSha256 = expectedComparison;
   if (deliveryError) {
     receipt.deliveryError = deliveryError;
     if (edition) receipt.expectedEdition = edition;
@@ -329,7 +403,8 @@ export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "
   if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
   endpoint = validateBaseUrl(endpoint);
   if (!Object.values(PRODUCTS).some(p => p.path === endpoint.pathname)) throw new Error("Unknown paid operation.");
-  if (endpoint.pathname.startsWith("/api/gpu-")) checkGpuPreview(endpoint, await previewGpu(endpoint, fetchImpl));
+  const expectedComparison = endpoint.pathname.startsWith("/api/gpu-")
+    ? checkGpuPreview(endpoint, await previewGpu(endpoint, fetchImpl)) : undefined;
   if (endpoint.pathname === "/api/weather") checkWeatherPreview(await previewWeather(endpoint, fetchImpl));
   if (["/api/x402-scout", "/api/x402-market"].includes(endpoint.pathname)) {
     checkMarketPreview(endpoint, await previewMarket(endpoint.origin, fetchImpl));
@@ -353,7 +428,7 @@ export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "
     if (!response.ok && !payment?.success) return await readJsonResponse(response);
     const body = await response.json().catch(() => null);
     return await finishPurchase(endpoint, { status: response.status, payment, body }, file,
-      response.ok ? undefined : "Delivery returned HTTP " + response.status);
+      response.ok ? undefined : "Delivery returned HTTP " + response.status, expectedComparison);
   } finally {
     await file?.close();
   }
@@ -382,6 +457,7 @@ export async function main(argv = process.argv.slice(2)) {
   discover
   preview <url|market>
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
+  audit gpu [same options, or --receipt <gpu-prices-receipt>] (read-only)
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
@@ -400,6 +476,21 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (mode === "audit" && action === "gpu") {
+      let body;
+      if (args[0] === "--receipt") {
+        if (args.length !== 2) throw new Error("Use audit gpu --receipt <gpu-prices-receipt>.");
+        const receipt = JSON.parse(await readFile(args[1], "utf8"));
+        body = receipt.body;
+        if (receipt.deliveryError || !body?.ranking || !verifyGpuComparison(body, receipt.previewComparisonSha256)) {
+          throw new Error("Missing or invalid GPU comparison receipt. Do not repurchase.");
+        }
+      } else {
+        body = await previewGpu(buildEndpoint(baseUrl, "gpu-prices", args));
+      }
+      console.log(JSON.stringify(await auditGpu(body), null, 2));
+      return;
+    }
     if (mode === "unpack") {
       if (args.length !== 1) throw new Error("Use unpack <receipt-file> <new-json-file>.");
       console.log(JSON.stringify(await unpackGpu(action, args[0]), null, 2));
