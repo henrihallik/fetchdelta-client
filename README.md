@@ -9,9 +9,20 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.6.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.6.1
 npx --no-install fetchdelta --help
 ```
+
+## Focused Agent Skills
+
+The [skill index](https://fetchdelta.com/.well-known/agent-skills/index.json) contains standalone Markdown guides with SHA-256 digests. Each starts with a free data preview. A skill is not a wallet or authorization to transact. Use the individual guides when a whole client installation is unnecessary:
+
+- [Compare cloud GPU rental cost and weekly prices](https://fetchdelta.com/.well-known/agent-skills/compare-gpu-rentals/SKILL.md)
+- [Find consecutive weather windows](https://fetchdelta.com/.well-known/agent-skills/find-weather-windows/SKILL.md)
+- [Research x402 demand and payer concentration](https://fetchdelta.com/.well-known/agent-skills/compare-x402-demand/SKILL.md)
+- [Read and monitor public HTML pages](https://fetchdelta.com/.well-known/agent-skills/monitor-public-pages/SKILL.md)
+
+With the Vercel skills CLI, list without installing: `npx skills add https://fetchdelta.com --list`. The guides also live in the public GitHub repository under `skills/`. No scripts are embedded in them.
 
 ## Evaluate Without Paying
 
@@ -181,6 +192,7 @@ As checked on 2026-09-24, Bazaar indexed `resolve` and `diff`, not the two newer
 - Pricing output is source text evidence, not verified prices or normalized plan comparisons.
 - `API_BASE_URL` defaults to `https://fetchdelta.com`. Only HTTPS is allowed, except local HTTP testing.
 - `PAYMENT_NETWORK` defaults to Base mainnet, `eip155:8453`; Base Sepolia `eip155:84532` is supported for isolated tests.
+- Both clients check the quoted operation before signing. On Base mainnet the recipient is pinned to `0x788aa4a08da3025c5b5a68be80752ca244e73158`, even when changing `API_BASE_URL`. Independently verify the recipient against your approved policy. Testnet recipients are not pinned.
 - `MAX_PAYMENT_USDC` is a decimal string with at most six fractional digits. Other networks, tokens, and over-budget offers are rejected. Redirects are not followed.
 
 Full API: [OpenAPI](https://fetchdelta.com/openapi.json), [agent skill](https://fetchdelta.com/skill.md), [manifest](https://fetchdelta.com/manifest).

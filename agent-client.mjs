@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.6.0";
+export const CLIENT_VERSION = "0.6.1";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -22,6 +22,7 @@ const USDC = {
   "eip155:8453": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
   "eip155:84532": "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
 };
+const BASE_RECEIVER = "0x788aa4a08da3025c5b5a68be80752ca244e73158";
 
 function validateBaseUrl(baseUrl) {
   const url = new URL(baseUrl);
@@ -249,30 +250,40 @@ export async function inspectPayment(endpoint, fetchImpl = fetch) {
 
 export function paymentPolicy(maxUsdc, network = "eip155:8453") {
   const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(String(maxUsdc));
-  if (!match || !USDC[network]) throw new Error("Invalid payment limit or unsupported payment network.");
+  if (!match || !Object.hasOwn(USDC, network)) throw new Error("Invalid payment limit or unsupported payment network.");
   const maximum = BigInt(match[1]) * 1000000n + BigInt((match[2] || "").padEnd(6, "0"));
-  return (_version, offers) => offers.filter((offer) => {
-    if (offer.network !== network || offer.scheme !== "exact" || String(offer.asset).toLowerCase() !== USDC[network]) return false;
-    if (!/^\d+$/.test(String(offer.amount))) return false;
+  return (version, offers) => offers.filter((offer) => {
+    if (version !== 2 || offer.network !== network || offer.scheme !== "exact" || typeof offer.asset !== "string" || offer.asset.toLowerCase() !== USDC[network]) return false;
+    if (typeof offer.payTo !== "string" || !/^0x[0-9a-f]{40}$/i.test(offer.payTo)) return false;
+    if (network === "eip155:8453" && offer.payTo.toLowerCase() !== BASE_RECEIVER) return false;
+    if (typeof offer.amount !== "string" || !/^\d+$/.test(offer.amount)) return false;
     return BigInt(offer.amount) > 0n && BigInt(offer.amount) <= maximum;
   });
 }
 
+export function checkPaymentResource(expected, paymentRequired) {
+  const resource = paymentRequired.resource?.url;
+  if (resource !== expected.href && resource !== new URL(expected.pathname, expected.origin).href) {
+    throw new Error("Payment resource does not match the requested API operation.");
+  }
+}
+
 export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "eip155:8453", fetchImpl = fetch }) {
   if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
-  endpoint = new URL(endpoint);
+  endpoint = validateBaseUrl(endpoint);
+  if (!Object.values(PRODUCTS).some(p => p.path === endpoint.pathname)) throw new Error("Unknown paid operation.");
   if (endpoint.pathname.startsWith("/api/gpu-")) checkGpuPreview(endpoint, await previewGpu(endpoint, fetchImpl));
   if (endpoint.pathname === "/api/weather") checkWeatherPreview(await previewWeather(endpoint, fetchImpl));
   if (["/api/x402-scout", "/api/x402-market"].includes(endpoint.pathname)) {
     checkMarketPreview(endpoint, await previewMarket(endpoint.origin, fetchImpl));
   }
-  const [{ ExactEvmScheme }, { wrapFetchWithPaymentFromConfig }, { privateKeyToAccount }] = await Promise.all([
+  const [{ ExactEvmScheme }, { x402Client, wrapFetchWithPayment }, { privateKeyToAccount }] = await Promise.all([
     import("@x402/evm/exact/client"), import("@x402/fetch"), import("viem/accounts"),
   ]);
-  const paidFetch = wrapFetchWithPaymentFromConfig(fetchImpl, {
-    schemes: [{ network, client: new ExactEvmScheme(privateKeyToAccount(privateKey)) }],
-    policies: [paymentPolicy(maxUsdc, network)],
-  });
+  const wallet = new x402Client().register(network, new ExactEvmScheme(privateKeyToAccount(privateKey)))
+    .registerPolicy(paymentPolicy(maxUsdc, network))
+    .onBeforePaymentCreation(({ paymentRequired }) => checkPaymentResource(endpoint, paymentRequired));
+  const paidFetch = wrapFetchWithPayment(fetchImpl, wallet);
   const response = await paidFetch(endpoint, {
     headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(90000),
   });

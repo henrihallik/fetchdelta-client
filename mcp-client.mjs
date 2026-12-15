@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { open, readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { buildEndpoint, checkGpuPreview, checkMarketPreview, checkWeatherPreview, CLIENT_VERSION, decodeGpuArchive, paymentPolicy, prices, unpackGpu } from "./agent-client.mjs";
+import { buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkWeatherPreview, CLIENT_VERSION, decodeGpuArchive, paymentPolicy, prices, unpackGpu } from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
 
@@ -78,9 +78,7 @@ export async function payMcp(client, baseUrl, action, urls, {
     // Reserve durable, exclusive storage before allowing the wallet to sign.
     if (receiptPath) receiptFile = await open(receiptPath, "wx", 0o600);
     const quote = await inspectMcp(client, baseUrl, action, urls);
-    const resource = quote.paymentRequired.resource?.url;
-    const canonicalResource = new URL(expected.pathname, expected.origin).href;
-    if (resource !== expected.href && resource !== canonicalResource) throw new Error("Payment resource does not match the requested API operation.");
+    checkPaymentResource(expected, quote.paymentRequired);
     const [{ x402Client }, { ExactEvmScheme }, { privateKeyToAccount }] = await Promise.all([
       import("@x402/core/client"), import("@x402/evm/exact/client"), import("viem/accounts"),
     ]);
