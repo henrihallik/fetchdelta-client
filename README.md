@@ -126,7 +126,12 @@ For example, with explicit budget authorization: `fetchdelta pay weather --city 
 
 Forecasts, not observations or warnings. The station must be within 50 km, the model issue under 12 hours old. Temperature and sustained wind refer to the end of each UTC hour. Precipitation and peak gust refer to the preceding hour. Missing optional fields are null. Based on [Deutscher Wetterdienst MOSMIX](https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_L/) and [GeoNames](https://www.geonames.org/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Station selection, unit conversion and intervals by FetchDelta. Preserve the provenance if sharing.
 
-The same purchase includes `daily`: the next seven dates, each with extrema of hourly forecasts, total precipitation when available and the longest continuous interval satisfying all limits within that day (first on ties, otherwise null). Check `firstDate`, `lastDate` and `dailyTimezone` for free. Each one-hour block is assigned by its start in the city's time zone, or UTC for stations and coordinates. Dates around a clock change may have 23 or 25 hours. `maxHourlyPrecipPct` is the maximum of individual hourly probabilities, not the chance of any rain over a day. `totalPrecipMm` is null if any hourly amount is missing.
+Check `remainingHoursToday`, `firstDate`, `lastDate` and `dailyTimezone` for free before paying. Skip the purchase for today alone when no full hours remain. The same purchase includes:
+
+- `remainingToday`: only the full hours still to come today, or null if none. Not a full-day high or low.
+- `daily`: the next seven dates, each with extrema of hourly forecasts, first UTC times of those extrema (`minTempAt`, `maxTempAt`), peak gust, precipitation total and the longest matching interval (first on ties, otherwise null). The same fields describe the partial day.
+
+Each hour is assigned by its start in the city's time zone, or UTC for stations and coordinates. Dates around a clock change may have 23 or 25 hours. `maxHourlyPrecipPct` is not a daily probability. Incomplete amounts or gusts result in null, not zero. Each hour includes a plain-language condition when known, reduced pressure in hPa and estimated relative humidity over water when supported by the forecast temperature and dew point.
 
 ## Market Benchmarks
 
