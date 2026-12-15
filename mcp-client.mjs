@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { open, readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { buildEndpoint, checkMarketPreview, checkWeatherPreview, CLIENT_VERSION, paymentPolicy, prices } from "./agent-client.mjs";
+import { buildEndpoint, checkGpuPreview, checkMarketPreview, checkWeatherPreview, CLIENT_VERSION, decodeGpuArchive, paymentPolicy, prices, unpackGpu } from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
 
@@ -33,9 +33,9 @@ export async function connectMcp(baseUrl = "https://fetchdelta.com", fetchImpl =
 function callParams(baseUrl, action, urls, retainAccess = false) {
   const endpoint = buildEndpoint(baseUrl, action, urls);
   return {
-    name: action.replaceAll("-", "_"), arguments: action.startsWith("x402-") || action === "weather"
+    name: action.replaceAll("-", "_"), arguments: action.startsWith("x402-") || action.startsWith("gpu-") || action === "weather"
       ? Object.fromEntries(endpoint.searchParams) : { urls: endpoint.searchParams.getAll("url") },
-    ...(retainAccess ? { _meta: { "com.fetchdelta/retain-watch-access": true } } : {}),
+    ...(retainAccess ? { _meta: action === "gpu-history" ? { "com.fetchdelta/retain-gpu-archive": true } : { "com.fetchdelta/retain-watch-access": true } } : {}),
   };
 }
 
@@ -55,6 +55,13 @@ export async function payMcp(client, baseUrl, action, urls, {
   try {
     if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
     const expected = buildEndpoint(baseUrl, action, urls);
+    if (action === "gpu-history" && !receiptPath) throw new Error("Dataset purchases require a private receipt file.");
+    if (action.startsWith("gpu-")) {
+      const preview = await client.callTool({ name: "preview_gpu", arguments: Object.fromEntries(expected.searchParams) });
+      if (preview.isError) throw new Error(preview.structuredContent?.error || "GPU preview unavailable.");
+      checkGpuPreview(expected, preview.structuredContent);
+      urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
+    }
     if (action.startsWith("x402-")) {
       const preview = await client.callTool({ name: "preview_market", arguments: {} });
       if (preview.isError) throw new Error("Market preview unavailable.");
@@ -94,6 +101,10 @@ export async function payMcp(client, baseUrl, action, urls, {
       throw new Error("Paid watch response has no access token. Retain transaction evidence and contact support without repurchasing.");
     }
     const receipt = { status: 200, payment, body: { ...body, ...(access ? { access } : {}) } };
+    if (action === "gpu-history") {
+      receipt.body.archive = { ...body.archive, data: result._meta?.["com.fetchdelta/gpu-archive"] };
+      decodeGpuArchive(receipt.body, expected.searchParams.get("edition"));
+    }
     if (receiptFile) {
       await receiptFile.writeFile(JSON.stringify(receipt, null, 2) + "\n");
       await receiptFile.sync();
@@ -126,6 +137,10 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`FetchDelta MCP client ${CLIENT_VERSION} (Node.js 22+)
   tools
   preview <url|market>
+  preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80]
+  inspect|pay gpu-prices [same options] [--edition <hash>]
+  inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
+  unpack <receipt-file> <new-json-file> (offline)
   preview|inspect|pay weather --city <name> [--country GB] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15]
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --minTempC 10 --maxTempC 25
   inspect|pay x402-scout [--category Data] [--edition <hash>]
@@ -139,6 +154,11 @@ Environment: API_BASE_URL (default https://fetchdelta.com), EVM_PRIVATE_KEY,
 MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).`);
       return;
     }
+    if (mode === "unpack") {
+      if (args.length !== 1) throw new Error("Use unpack <receipt-file> <new-json-file>.");
+      console.log(JSON.stringify(await unpackGpu(action, args[0]), null, 2));
+      return;
+    }
     if (!["tools", "preview", "inspect", "pay", "poll"].includes(mode)) throw new Error("Unknown MCP command.");
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
     client = await connectMcp(baseUrl);
@@ -146,6 +166,8 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     if (mode === "tools") {
       if (action || args.length) throw new Error("Use tools without arguments.");
       result = await client.listTools();
+    } else if (mode === "preview" && action === "gpu") {
+      result = await client.callTool({ name: "preview_gpu", arguments: callParams(baseUrl, "gpu-prices", args).arguments });
     } else if (mode === "preview" && action === "weather") {
       result = await client.callTool({ name: "preview_weather", arguments: callParams(baseUrl, action, args).arguments });
     } else if (mode === "preview") {

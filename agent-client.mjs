@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import { open, readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.5.0";
+export const CLIENT_VERSION = "0.6.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -12,6 +14,8 @@ const PRODUCTS = {
   "x402-scout": { path: "/api/x402-scout", maxUrls: 0, price: "0.05" },
   "x402-market": { path: "/api/x402-market", maxUrls: 0, price: "0.50" },
   weather: { path: "/api/weather", maxUrls: 0, price: "0.005" },
+  "gpu-prices": { path: "/api/gpu-prices", maxUrls: 0, price: "0.02" },
+  "gpu-history": { path: "/api/gpu-history", maxUrls: 0, price: "2.00" },
 };
 export const prices = Object.freeze(Object.fromEntries(Object.entries(PRODUCTS).map(([name, p]) => [name, p.price])));
 const USDC = {
@@ -32,6 +36,21 @@ export function buildEndpoint(baseUrl, action, urls = []) {
   const product = PRODUCTS[action];
   if (!Object.hasOwn(PRODUCTS, action)) throw new Error(`Unknown action: ${action}`);
   const endpoint = new URL(product.path, validateBaseUrl(baseUrl));
+  if (action.startsWith("gpu-")) {
+    if (!Array.isArray(urls) || urls.length % 2) throw new Error("GPU actions accept named options only.");
+    for (let i = 0; i < urls.length; i += 2) {
+      const key = urls[i].slice(2);
+      const value = String(urls[i + 1]);
+      const valid = key === "edition" ? /^[a-f0-9]{64}$/.test(value) : action === "gpu-prices" && (
+        (key === "model" && /^[a-z0-9][a-z0-9-]{0,47}$/i.test(value)) ||
+        (key === "market" && ["spot", "on_demand"].includes(value)) ||
+        (["gpus", "minVram", "hours"].includes(key) && /^[1-9]\d{0,3}$/.test(value) &&
+          Number(value) <= (key === "hours" ? 8760 : 1024)));
+      if (!urls[i].startsWith("--") || !valid || endpoint.searchParams.has(key)) throw new Error("Invalid or repeated GPU option.");
+      endpoint.searchParams.set(key, value);
+    }
+    return endpoint;
+  }
   if (action === "weather") {
     const allowed = ["city", "country", "lat", "lon", "station", "maxPrecipPct", "maxWindKph", "minTempC", "maxTempC", "durationHours"];
     if (!Array.isArray(urls) || urls.length % 2) throw new Error("Weather requires named options.");
@@ -137,6 +156,59 @@ export async function previewMarket(baseUrl, fetchImpl = fetch) {
   }));
 }
 
+export async function previewGpu(endpoint, fetchImpl = fetch) {
+  const url = new URL("/api/gpu-prices/preview", validateBaseUrl(endpoint));
+  url.search = new URL(endpoint).search;
+  return readJsonResponse(await fetchImpl(url, {
+    headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30000),
+  }));
+}
+
+export function checkGpuPreview(endpoint, preview) {
+  const pinned = endpoint.searchParams.get("edition");
+  if (!/^[a-f0-9]{64}$/.test(preview?.edition) || (pinned && pinned !== preview.edition)) {
+    throw new Error("Missing or changed GPU edition. Inspect the free preview before paying.");
+  }
+  if (endpoint.pathname === "/api/gpu-prices" && (preview.comparisonAvailable !== true || !(preview.providers >= 2))) {
+    throw new Error("Fewer than two matching GPU providers.");
+  }
+  if (endpoint.pathname === "/api/gpu-history" && (preview.archive?.format !== "fetchdelta.gpu.v1" ||
+      !/^[a-f0-9]{64}$/.test(preview.archive?.sha256) || !(preview.coverage?.weeklyRows > 0))) {
+    throw new Error("GPU history unavailable.");
+  }
+  endpoint.searchParams.set("edition", preview.edition);
+}
+
+const sha256 = input => createHash("sha256").update(input).digest("hex");
+export function decodeGpuArchive(body, expected = body?.edition) {
+  const archive = body?.archive;
+  if (!archive || archive.format !== "fetchdelta.gpu.v1" || archive.encoding !== "gzip+base64" ||
+      typeof archive.data !== "string" || archive.data.length > 1200000 || expected !== body.edition) {
+    throw new Error("Unexpected GPU archive or edition. Retain the receipt; do not repurchase.");
+  }
+  const compressed = Buffer.from(archive.data, "base64");
+  if (compressed.length !== archive.compressedBytes || sha256(compressed) !== archive.sha256) {
+    throw new Error("GPU archive checksum mismatch. Retain the receipt; do not repurchase.");
+  }
+  const json = gunzipSync(compressed, { maxOutputLength: 6000000 });
+  if (json.length !== archive.jsonBytes || sha256(json) !== expected || JSON.parse(json).format !== archive.format) {
+    throw new Error("GPU history checksum mismatch. Retain the receipt; do not repurchase.");
+  }
+  return json;
+}
+
+export async function unpackGpu(receiptPath, outputPath) {
+  if (!receiptPath || !outputPath) throw new Error("Use unpack <receipt-file> <new-json-file>.");
+  const receipt = JSON.parse(await readFile(receiptPath, "utf8"));
+  const data = decodeGpuArchive(receipt.body);
+  const file = await open(outputPath, "wx", 0o600);
+  try {
+    await file.writeFile(data);
+    await file.sync();
+  } finally { await file.close(); }
+  return { file: outputPath, bytes: data.length, sha256: receipt.body.edition };
+}
+
 export async function previewWeather(endpoint, fetchImpl = fetch) {
   const url = new URL("/api/weather/preview", validateBaseUrl(endpoint));
   url.search = new URL(endpoint).search;
@@ -189,6 +261,7 @@ export function paymentPolicy(maxUsdc, network = "eip155:8453") {
 export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "eip155:8453", fetchImpl = fetch }) {
   if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
   endpoint = new URL(endpoint);
+  if (endpoint.pathname.startsWith("/api/gpu-")) checkGpuPreview(endpoint, await previewGpu(endpoint, fetchImpl));
   if (endpoint.pathname === "/api/weather") checkWeatherPreview(await previewWeather(endpoint, fetchImpl));
   if (["/api/x402-scout", "/api/x402-market"].includes(endpoint.pathname)) {
     checkMarketPreview(endpoint, await previewMarket(endpoint.origin, fetchImpl));
@@ -206,6 +279,7 @@ export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "
   const body = await readJsonResponse(response);
   const payment = decodeHeader(response.headers.get("PAYMENT-RESPONSE"));
   if (!payment?.success || !payment.transaction) throw new Error("The server did not confirm a settled payment.");
+  if (endpoint.pathname === "/api/gpu-history") decodeGpuArchive(body, endpoint.searchParams.get("edition"));
   return { status: response.status, payment, body };
 }
 
@@ -232,6 +306,10 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`FetchDelta client ${CLIENT_VERSION} (Node.js 22+)
   discover
   preview <url|market>
+  preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80]
+  inspect|pay gpu-prices [same options] [--edition <hash>]
+  inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
+  unpack <receipt-file> <new-json-file> (offline)
   preview|inspect|pay weather --city <name> [--country GB] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15]
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --minTempC 10 --maxTempC 25
   inspect|pay x402-scout [--category Data] [--edition <hash>]
@@ -247,12 +325,21 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (mode === "unpack") {
+      if (args.length !== 1) throw new Error("Use unpack <receipt-file> <new-json-file>.");
+      console.log(JSON.stringify(await unpackGpu(action, args[0]), null, 2));
+      return;
+    }
     if (mode === "discover") {
       if (action || args.length) throw new Error("Use discover without arguments.");
       console.log(JSON.stringify(await discoverServices(baseUrl), null, 2));
       return;
     }
     if (mode === "preview") {
+      if (action === "gpu") {
+        console.log(JSON.stringify(await previewGpu(buildEndpoint(baseUrl, "gpu-prices", args)), null, 2));
+        return;
+      }
       if (action === "weather") {
         console.log(JSON.stringify(await previewWeather(buildEndpoint(baseUrl, action, args)), null, 2));
         return;
@@ -277,6 +364,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     if (action === "page-watch-30d" && !receiptPath) throw new Error("Watch purchases require --receipt <file> to retain your access token.");
+    if (action === "gpu-history" && !receiptPath) throw new Error("Dataset purchases require --receipt <file> to retain the archive.");
     if (!process.env.EVM_PRIVATE_KEY) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
     // Reserve the receipt before paying so an existing file cannot be overwritten after settlement.
     if (receiptPath) receiptFile = await open(receiptPath, "wx", 0o600);
@@ -290,6 +378,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       await receiptFile.sync();
     }
     const { access, ...body } = receipt.body;
+    if (action === "gpu-history") delete body.archive.data;
     console.log(JSON.stringify({ ...receipt, body, ...(receiptPath ? { receiptFile: receiptPath } : {}) }, null, 2));
   } catch (error) {
     console.error(error.message);

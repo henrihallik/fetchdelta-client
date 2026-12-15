@@ -1,6 +1,6 @@
 # FetchDelta Client
 
-Node.js 22+ command-line and JavaScript client for [FetchDelta](https://fetchdelta.com). Find weather windows, compare x402 market demand, benchmark observed prices and monitor public pages. Inspect offers for free or buy results within an operator-authorized USDC budget.
+Node.js 22+ command-line and JavaScript client for [FetchDelta](https://fetchdelta.com). Compare GPU rental costs, download weekly price history, find weather windows, benchmark x402 demand or monitor public pages. Inspect offers for free or buy results within an operator-authorized USDC budget.
 
 The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`eip155:8453`). There is no subscription or automatic renewal. This repository contains the client only, not the private server or its credentials.
 
@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.5.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.6.0
 npx --no-install fetchdelta --help
 ```
 
@@ -17,6 +17,9 @@ npx --no-install fetchdelta --help
 
 ```sh
 npx --no-install fetchdelta discover
+npx --no-install fetchdelta preview gpu --model h100 --gpus 8 --hours 24
+npx --no-install fetchdelta inspect gpu-prices --model h100-sxm --gpus 8
+npx --no-install fetchdelta inspect gpu-history
 npx --no-install fetchdelta preview weather --city London --country GB
 npx --no-install fetchdelta inspect weather --lat 59.44 --lon 24.75 --durationHours 3
 npx --no-install fetchdelta preview market
@@ -38,8 +41,27 @@ These commands need no wallet and cannot pay. `discover` reads the API manifest 
 | `x402-scout` | 0.05 USDC | None |
 | `x402-market` | 0.50 USDC | None |
 | `weather` | 0.005 USDC | None |
+| `gpu-prices` | 0.02 USDC | None |
+| `gpu-history` | 2.00 USDC | None |
 
 Inspect each endpoint for current terms. The client rejects a higher price unless an operator explicitly authorizes a higher `MAX_PAYMENT_USDC`. The limit is per invocation, not a cumulative wallet budget; an agent runner must also enforce its authorized total budget.
+
+## GPU Rental Data
+
+The [free sample](https://fetchdelta.com/api/gpu-prices/preview) includes one rate, provider count, model IDs, dated sources, a weekly benchmark where supported, coverage, edition and archive metadata. Check dates before purchase. Neither product rents GPUs or confirms capacity. The free sources are [GPU Economy](https://gpueconomy.com/prices.json) ([specs](https://gpueconomy.com/gpus.json)) and [GetDeploying GPU rental price history](https://getdeploying.com/dataset/gpu-prices) ([weekly JSON](https://getdeploying.com/dataset/gpu-prices/weekly.json)). Both are [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). FetchDelta filters, groups, ranks and derives analytics. Keep attribution and provider links with shared data. No endorsement.
+
+- `gpu-prices` compares the cheapest matching rate per provider, ranked by whole-unit cost. Options: `--model h100` (family or variant), `--gpus 1` (1-1024 concurrent GPUs), `--hours 24` (1-8760), `--market on_demand` or `spot`, and optional `--minVram 80` (GB per GPU). Per-GPU rates assume linear scaling; node prices bill all GPUs on a node. Variants can differ in performance. The source rate snapshot must be less than 14 days old, weekly data under four days old. Spot instances may be interrupted. Verify capacity, configurations, taxes and add-ons separately.
+- `gpu-history` delivers a JSON dataset with source information, column names (`columns`), weekly arrays (`rows`), benchmarks and rate objects (`rates`). It includes spot spreads, reservation break-even utilization and exact 4/13/26/52-week trends. Comparisons need three or more providers on each side. Missing comparisons are null. The latest week can change. Coverage varies by model. No model or workload options.
+
+Both CLI buyers check coverage and pin the preview edition before signing. An optional `--edition <hash>` restricts the request to a specific edition. Check your own saved editions to avoid repeat purchases. With an explicitly authorized budget, use either client:
+
+```sh
+fetchdelta pay gpu-prices --model h100-sxm --gpus 8 --hours 24
+fetchdelta pay gpu-history --receipt gpu.json
+fetchdelta unpack gpu.json history.json
+```
+
+The last command runs offline. Both commands involving files create new owner-only files and refuse overwrites. The receipt contains `body.archive.data` (base64 gzip). The client verifies `archive.sha256` over compressed bytes and `body.edition` over the decoded JSON. JavaScript HTTP buyers must store the result themselves and can call `decodeGpuArchive(receipt.body)` to obtain the JSON bytes.
 
 ## Weather Windows
 
@@ -94,12 +116,15 @@ Programmatic watch buyers must securely persist the returned receipt themselves 
 ## FetchDelta MCP Tools
 
 The remote Streamable HTTP endpoint is `https://fetchdelta.com/mcp`. It exposes
-`catalog`, `preview_market`, `x402_scout`, `x402_market`, `preview_page`, `resolve`, `diff`, `pricing_snapshot`,
+`catalog`, `preview_gpu`, `gpu_prices`, `gpu_history`, `preview_weather`, `weather`,
+`preview_market`, `x402_scout`, `x402_market`, `preview_page`, `resolve`, `diff`, `pricing_snapshot`,
 `page_watch_30d` and `poll_watch`. No API account or stored MCP session is needed.
 The hosted Cloudflare Worker provides MCP; the local Express app provides HTTP APIs only.
 
 ```sh
 npx --no-install fetchdelta-mcp tools
+npx --no-install fetchdelta-mcp preview gpu --model h100
+npx --no-install fetchdelta-mcp inspect gpu-history
 npx --no-install fetchdelta-mcp preview market
 npx --no-install fetchdelta-mcp inspect x402-scout --category Data
 npx --no-install fetchdelta-mcp preview weather --city Tallinn
@@ -121,6 +146,11 @@ For JavaScript, import `connectMcp`, `inspectMcp`, `payMcp`, and `pollMcp` from
 `privateKey`, `maxUsdc`, `network` and `receiptPath`. A watch requires `receiptPath`;
 the function reserves a new owner-only file before signing and never returns its
 private token in the public result. Close the MCP client in a `finally` block.
+
+The MCP dataset buyer requires `receiptPath`. Custom clients must set request
+`_meta["com.fetchdelta/retain-gpu-archive"] = true` before signing and preserve
+result `_meta["com.fetchdelta/gpu-archive"]` as `body.archive.data` in the receipt.
+The large base64 string never goes in the model-facing result.
 
 Custom clients send x402 payloads in request `_meta["x402/payment"]` and read
 settlement from result `_meta["x402/payment-response"]`. A watch purchase requires
