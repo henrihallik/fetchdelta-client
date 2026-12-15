@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 import { open, readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { buildEndpoint, CLIENT_VERSION, paymentPolicy } from "./agent-client.mjs";
+import { buildEndpoint, checkMarketPreview, CLIENT_VERSION, paymentPolicy, prices } from "./agent-client.mjs";
 
-const prices = { resolve: "0.002", diff: "0.004", "pricing-snapshot": "0.02", "page-watch-30d": "0.50" };
 const watchAccessMeta = "com.fetchdelta/watch-access";
 
 export async function connectMcp(baseUrl = "https://fetchdelta.com", fetchImpl = fetch) {
@@ -34,7 +33,8 @@ export async function connectMcp(baseUrl = "https://fetchdelta.com", fetchImpl =
 function callParams(baseUrl, action, urls, retainAccess = false) {
   const endpoint = buildEndpoint(baseUrl, action, urls);
   return {
-    name: action.replaceAll("-", "_"), arguments: { urls: endpoint.searchParams.getAll("url") },
+    name: action.replaceAll("-", "_"), arguments: action.startsWith("x402-")
+      ? Object.fromEntries(endpoint.searchParams) : { urls: endpoint.searchParams.getAll("url") },
     ...(retainAccess ? { _meta: { "com.fetchdelta/retain-watch-access": true } } : {}),
   };
 }
@@ -53,13 +53,19 @@ export async function payMcp(client, baseUrl, action, urls, {
 } = {}) {
   let receiptFile;
   try {
-    const params = callParams(baseUrl, action, urls, true);
     if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
+    const expected = buildEndpoint(baseUrl, action, urls);
+    if (action.startsWith("x402-")) {
+      const preview = await client.callTool({ name: "preview_market", arguments: {} });
+      if (preview.isError) throw new Error("Market preview unavailable.");
+      checkMarketPreview(expected, preview.structuredContent);
+      urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
+    }
+    const params = callParams(baseUrl, action, urls, true);
     if (action === "page-watch-30d" && !receiptPath) throw new Error("Watch purchases require a private receipt file.");
     // Reserve durable, exclusive storage before allowing the wallet to sign.
     if (receiptPath) receiptFile = await open(receiptPath, "wx", 0o600);
     const quote = await inspectMcp(client, baseUrl, action, urls);
-    const expected = buildEndpoint(baseUrl, action, urls);
     const resource = quote.paymentRequired.resource?.url;
     const canonicalResource = new URL(expected.pathname, expected.origin).href;
     if (resource !== expected.href && resource !== canonicalResource) throw new Error("Payment resource does not match the requested API operation.");
@@ -114,7 +120,9 @@ export async function main(argv = process.argv.slice(2)) {
     if (!mode || ["--help", "-h"].includes(mode)) {
       console.log(`FetchDelta MCP client ${CLIENT_VERSION} (Node.js 22+)
   tools
-  preview <url>
+  preview <url|market>
+  inspect|pay x402-scout [--category Data] [--edition <hash>]
+  inspect|pay x402-market [--edition <hash>]
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
   pay <action> <url> [url...] [--receipt <file>]
   poll <receipt-file>
@@ -133,7 +141,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       result = await client.listTools();
     } else if (mode === "preview") {
       if (!action || args.length) throw new Error("Use preview <url>.");
-      result = await client.callTool({ name: "preview_page", arguments: { url: action } });
+      result = await client.callTool(action === "market" ? { name: "preview_market", arguments: {} } : { name: "preview_page", arguments: { url: action } });
     } else if (mode === "poll") {
       if (!action || args.length) throw new Error("Use poll <receipt-file>.");
       result = await pollMcp(client, JSON.parse(await readFile(action, "utf8")), baseUrl);

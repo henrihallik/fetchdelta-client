@@ -2,14 +2,17 @@
 import { open, readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
-export const CLIENT_VERSION = "0.3.0";
+export const CLIENT_VERSION = "0.4.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
   diff: { path: "/api/diff", maxUrls: 1, price: "0.004" },
   "pricing-snapshot": { path: "/api/pricing-snapshot", maxUrls: 5, price: "0.02" },
   "page-watch-30d": { path: "/api/page-watch-30d", maxUrls: 5, price: "0.50" },
+  "x402-scout": { path: "/api/x402-scout", maxUrls: 0, price: "0.05" },
+  "x402-market": { path: "/api/x402-market", maxUrls: 0, price: "0.50" },
 };
+export const prices = Object.freeze(Object.fromEntries(Object.entries(PRODUCTS).map(([name, p]) => [name, p.price])));
 const USDC = {
   "eip155:8453": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
   "eip155:84532": "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
@@ -24,13 +27,25 @@ function validateBaseUrl(baseUrl) {
   return url;
 }
 
-export function buildEndpoint(baseUrl, action, urls) {
+export function buildEndpoint(baseUrl, action, urls = []) {
   const product = PRODUCTS[action];
-  if (!product) throw new Error(`Unknown action: ${action}`);
+  if (!Object.hasOwn(PRODUCTS, action)) throw new Error(`Unknown action: ${action}`);
+  const endpoint = new URL(product.path, validateBaseUrl(baseUrl));
+  if (product.maxUrls === 0) {
+    if (!Array.isArray(urls) || urls.length % 2) throw new Error("Market actions accept named options only.");
+    for (let i = 0; i < urls.length; i += 2) {
+      const flag = urls[i];
+      const value = urls[i + 1];
+      const category = flag === "--category" && action === "x402-scout" && ["All", "AI", "Blockchain", "Compute", "Content", "Data", "Finance", "Other", "Verification"].includes(value);
+      const edition = flag === "--edition" && /^[a-f0-9]{64}$/.test(value);
+      if (!(category || edition) || endpoint.searchParams.has(flag.slice(2))) throw new Error("Invalid or repeated market option.");
+      endpoint.searchParams.set(flag.slice(2), value);
+    }
+    return endpoint;
+  }
   if (!Array.isArray(urls) || !urls.length || urls.length > product.maxUrls) {
     throw new Error(`${action} needs 1${product.maxUrls > 1 ? ` to ${product.maxUrls}` : ""} URL(s).`);
   }
-  const endpoint = new URL(product.path, validateBaseUrl(baseUrl));
   for (const value of urls) {
     const url = new URL(value);
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
@@ -98,6 +113,22 @@ export async function previewPage(baseUrl, targetUrl, fetchImpl = fetch) {
   }));
 }
 
+export async function previewMarket(baseUrl, fetchImpl = fetch) {
+  return readJsonResponse(await fetchImpl(new URL("/api/x402-market/preview", validateBaseUrl(baseUrl)), {
+    headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30000),
+  }));
+}
+
+export function checkMarketPreview(endpoint, preview) {
+  const category = endpoint.searchParams.get("category") || "All";
+  const group = category === "All" ? preview?.market : preview?.categories?.find((row) => row.category === category);
+  if (!group || !Number.isSafeInteger(group.qualified) || group.qualified < 1) throw new Error("No qualifying services in this category.");
+  if (!/^[a-f0-9]{64}$/.test(preview?.edition)) throw new Error("No valid market edition.");
+  const pinned = endpoint.searchParams.get("edition");
+  if (pinned && pinned !== preview.edition) throw new Error("Edition changed. Inspect the free market preview before paying.");
+  endpoint.searchParams.set("edition", preview.edition);
+}
+
 export async function inspectPayment(endpoint, fetchImpl = fetch) {
   const response = await fetchImpl(endpoint, {
     headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30000),
@@ -123,6 +154,10 @@ export function paymentPolicy(maxUsdc, network = "eip155:8453") {
 
 export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "eip155:8453", fetchImpl = fetch }) {
   if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
+  endpoint = new URL(endpoint);
+  if (["/api/x402-scout", "/api/x402-market"].includes(endpoint.pathname)) {
+    checkMarketPreview(endpoint, await previewMarket(endpoint.origin, fetchImpl));
+  }
   const [{ ExactEvmScheme }, { wrapFetchWithPaymentFromConfig }, { privateKeyToAccount }] = await Promise.all([
     import("@x402/evm/exact/client"), import("@x402/fetch"), import("viem/accounts"),
   ]);
@@ -161,7 +196,9 @@ export async function main(argv = process.argv.slice(2)) {
     if (!mode || mode === "--help" || mode === "-h") {
       console.log(`FetchDelta client ${CLIENT_VERSION} (Node.js 22+)
   discover
-  preview <url>
+  preview <url|market>
+  inspect|pay x402-scout [--category Data] [--edition <hash>]
+  inspect|pay x402-market [--edition <hash>]
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
   pay <action> <url> [url...] [--receipt <file>]
   poll <receipt-file>
@@ -180,7 +217,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     }
     if (mode === "preview") {
       if (!action || args.length) throw new Error("Use preview <url>.");
-      console.log(JSON.stringify(await previewPage(baseUrl, action), null, 2));
+      console.log(JSON.stringify(action === "market" ? await previewMarket(baseUrl) : await previewPage(baseUrl, action), null, 2));
       return;
     }
     if (mode === "poll") {

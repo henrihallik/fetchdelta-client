@@ -1,7 +1,7 @@
 {
   "name": "fetchdelta-client",
-  "version": "0.3.0",
-  "description": "Budget-capped x402 client for FetchDelta public-page APIs",
+  "version": "0.4.0",
+  "description": "Budget-capped x402 client for FetchDelta market benchmarks and public-page APIs",
   "type": "module",
   "license": "MIT",
   "engines": { "node": ">=22" },

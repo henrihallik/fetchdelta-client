@@ -1,6 +1,6 @@
 # FetchDelta Client
 
-Node.js 22+ command-line and JavaScript client for [FetchDelta](https://fetchdelta.com), a public-page API for AI agents. Discover products, preview a page, inspect x402 prices, buy a result within an authorized USDC budget, and poll a prepaid watch.
+Node.js 22+ command-line and JavaScript client for [FetchDelta](https://fetchdelta.com). Compare x402 market demand, benchmark observed prices and monitor public pages. Inspect offers for free or buy results within an operator-authorized USDC budget.
 
 The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`eip155:8453`). There is no subscription or automatic renewal. This repository contains the client only, not the private server or its credentials.
 
@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.3.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.4.0
 npx --no-install fetchdelta --help
 ```
 
@@ -17,6 +17,9 @@ npx --no-install fetchdelta --help
 
 ```sh
 npx --no-install fetchdelta discover
+npx --no-install fetchdelta preview market
+npx --no-install fetchdelta inspect x402-scout --category Data
+npx --no-install fetchdelta inspect x402-market
 npx --no-install fetchdelta preview https://example.com
 npx --no-install fetchdelta inspect resolve https://example.com
 npx --no-install fetchdelta inspect page-watch-30d https://example.com/docs https://example.com/pricing
@@ -30,8 +33,18 @@ These commands need no wallet and cannot pay. `discover` reads the API manifest 
 | `diff` | 0.004 USDC | 1 |
 | `pricing-snapshot` | 0.02 USDC | 1-5 |
 | `page-watch-30d` | 0.50 USDC | 1-5 |
+| `x402-scout` | 0.05 USDC | None |
+| `x402-market` | 0.50 USDC | None |
 
 Inspect each endpoint for current terms. The client rejects a higher price unless an operator explicitly authorizes a higher `MAX_PAYMENT_USDC`. The limit is per invocation, not a cumulative wallet budget; an agent runner must also enforce its authorized total budget.
+
+## Market Benchmarks
+
+The [free JSON sample](https://fetchdelta.com/api/x402-market/preview) includes the edition hash, measurement time, coverage, price quartiles, filters and top three rows. Use the same commands with either CLI. For a single category, `x402-scout` returns up to ten rows and one cohort's price bands. Categories are case-sensitive and listed in the preview. The default is All. The full `x402-market` includes every qualifying row and every category, so there is no need to purchase both.
+
+With an authorized budget, use `fetchdelta pay x402-scout --category Data --edition <hash>` or `fetchdelta pay x402-market --edition <hash>`. Both buyers check availability and pin the preview edition before signing. An unavailable category or changed edition stops purchase. Store the edition with your results to skip duplicates across invocations. Reports are generated on demand and can be up to 36 hours old.
+
+Rank uses trailing 30-day USD volume outside the top three paying addresses. Wallet counts may include tests and do not establish distinct customers or revenue. The underlying data has partial facilitator coverage. Data: [x402-list.com](https://x402-list.com/api/v1/services) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), adapted with filtering, ranking and cohort statistics. Retain the report's provenance when sharing it. The data license is separate from the client license.
 
 ## Buy With An Authorized Wallet
 
@@ -70,12 +83,14 @@ Programmatic watch buyers must securely persist the returned receipt themselves 
 ## FetchDelta MCP Tools
 
 The remote Streamable HTTP endpoint is `https://fetchdelta.com/mcp`. It exposes
-`catalog`, `preview_page`, `resolve`, `diff`, `pricing_snapshot`,
+`catalog`, `preview_market`, `x402_scout`, `x402_market`, `preview_page`, `resolve`, `diff`, `pricing_snapshot`,
 `page_watch_30d` and `poll_watch`. No API account or stored MCP session is needed.
 The hosted Cloudflare Worker provides MCP; the local Express app provides HTTP APIs only.
 
 ```sh
 npx --no-install fetchdelta-mcp tools
+npx --no-install fetchdelta-mcp preview market
+npx --no-install fetchdelta-mcp inspect x402-scout --category Data
 npx --no-install fetchdelta-mcp preview https://example.com
 npx --no-install fetchdelta-mcp inspect resolve https://example.com
 # Only with a wallet and budget already authorized by its operator:
@@ -84,7 +99,7 @@ npx --no-install fetchdelta-mcp pay page-watch-30d https://example.com --receipt
 npx --no-install fetchdelta-mcp poll watch.json
 ```
 
-The first three commands cannot sign payments. Paid tools require an x402-aware
+Only pay commands can sign payments. Paid tools require an x402-aware
 client; a generic MCP connection alone cannot pay. The supplied MCP buyer uses
 the official MCP and x402 SDKs, checks the expected API resource, caps Base USDC
 payments at the product price, and makes one signed attempt without purchase retries.
