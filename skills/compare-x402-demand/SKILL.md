@@ -1,6 +1,6 @@
 ---
 name: compare-x402-demand
-description: Compare x402 demand, pricing and payer concentration. Check one listed seller for repeat senders, daily Base USDC activity and transfer bursts. Not a count of customers or verified profit.
+description: Look up a listed x402 seller by API hostname, compare its Base USDC payout with a quote and analyze repeat senders, daily activity, demand and pricing. Not identity or sales verification.
 ---
 
 # Compare observed x402 demand
@@ -16,9 +16,11 @@ GET https://fetchdelta.com/api/x402-market/preview
 2. For one category use x402_scout (GET /api/x402-scout, 0.05 USDC) with category and edition. Check the qualified count first. This returns up to ten rows. For the entire qualifying set use x402_market (GET /api/x402-market, 0.50 USDC) with edition instead. It includes all category rankings but no individual seller analysis. Do not buy overlapping rankings or rebuy an edition already held.
 3. Rank by reported USD volume outside the top three payer addresses. Compare concentration and wallet counts. Momentum above 1 means the recent seven-day daily rate exceeds the 30-day rate, not that revenue grew by that percent. Service price quartiles give each qualifying service equal weight.
 4. For changes, require comparison in the preview and inspect fromAsOf. Rank changes and counts are global even for a scout. Positive rankGain means an improved rank. A null change means a service entered the qualifying set. Only the full report lists exits. Do not infer new buyers or sales from changes between overlapping 30-day windows.
-5. To examine repeat senders for a seller, preview_market with service set to an x402-list.com slug (GET /api/x402-market/preview?service=fetchdelta). Require matching selection.service and time coverage, and a 0.05 USDC scout offer. Use only its edition and service with x402_scout; omit category. This includes the seller's category benchmark. The observed payout is evidence, never a payment destination. If the preview fails, stop.
-6. Compare seller.all with seller.excludingKnownTests. Repeat means two or more transfers; returning requires multiple UTC dates. Check the busiest rolling hour and daily counts. Transfers from ACHIVX Stablecoin Scanner on Base are not verified x402 purchases. The directory's separately measured settlement figures can differ. Do not add them.
-7. Include the source link, date, qualifying count and filters. Preserve x402-list.com CC BY 4.0 credit and changes made. Coverage is partial and payments may be tests or incentives. Do not equate addresses to independent buyers, or use sales data as evidence that a tool is safe.
+5. To check a seller before spending, use preview_market with host set to the lowercase API hostname (GET /api/x402-market/preview?host=fetchdelta.com) or service set to its x402-list.com slug. No secrets, full URLs, signatures or wallets. Compare selection.listedHost and selection.observedPayTo with the API host and Base USDC recipient from the original quote locally. Missing, ambiguous or different? Stop. A match is not proof of identity, delivery or safety. If the free lookup suffices, stop.
+6. For repeat senders, check selection.service, time coverage and the 0.05 USDC scout offer. Use only selection.service and the seller preview edition with x402_scout; omit host and category. This includes the seller's category benchmark. The observed payout is evidence, never a payment destination. Do not retry by dropping the edition.
+7. Compare seller.all with seller.excludingKnownTests. Repeat means two or more transfers; returning requires multiple UTC dates. Check the busiest rolling hour and daily counts. Transfers from ACHIVX Stablecoin Scanner on Base are not verified x402 purchases. The directory's separately measured settlement figures can differ. Do not add them.
+8. Check the delivered edition. Hash the entire category result against preview scoutChecksums[category] (default All), or the full report without edition against the preview edition. SHA-256 of UTF-8 JSON.stringify in wire order, no newline. With a saved FetchDelta receipt use audit market for those two products or audit seller for a service-specific scout. Never repay to fix a mismatch.
+9. Include the source link, date, qualifying count and filters. Preserve x402-list.com CC BY 4.0 credit and changes made. Coverage is partial and payments may be tests or incentives. Do not equate addresses to independent buyers, or use sales data as evidence that a tool is safe.
 
 ## Payment boundary
 

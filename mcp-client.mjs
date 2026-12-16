@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { open, readFile, realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import {
   buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview,
-  CLIENT_VERSION, createBuyer, finishPurchase, pinPriceEvidence, pinQa, prices, qaRequest, readQaRecord, unpackGpu,
+  CLIENT_VERSION, checkRequestPin, checkSellerHost, createBuyer, finishPurchase, marketPreviewArgs, pinPriceEvidence,
+  pinQa, prices, purchaseArgs, qaRequest, readQaRecord, reserveReceipt, unpackGpu,
 } from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
@@ -64,7 +65,7 @@ async function quoteMcp(client, params) {
 }
 
 export async function payMcp(client, baseUrl, action, urls, {
-  signer, privateKey, maxUsdc = prices[action], network, receiptPath,
+  signer, privateKey, maxUsdc = prices[action], network, receiptPath, expectedRequestSha256,
 } = {}) {
   let receiptFile;
   try {
@@ -82,7 +83,7 @@ export async function payMcp(client, baseUrl, action, urls, {
       const service = expected.searchParams.get("service");
       const preview = await client.callTool({ name: "preview_market", arguments: service ? { service } : {} });
       if (preview.isError) throw new Error("Market preview unavailable.");
-      checkMarketPreview(expected, preview.structuredContent);
+      expectedComparison = checkMarketPreview(expected, preview.structuredContent);
       urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
     }
     const params = callParams(baseUrl, action, urls, true);
@@ -108,9 +109,9 @@ export async function payMcp(client, baseUrl, action, urls, {
       params.arguments.edition = expected.searchParams.get("edition");
     }
     if (action === "page-watch-30d" && !receiptPath) throw new Error("Watch purchases require a private receipt file.");
-    const wallet = await createBuyer(expected, { signer, privateKey, maxUsdc, network }, true);
-    // Reserve durable, exclusive storage before allowing the wallet to sign.
-    if (receiptPath) receiptFile = await open(receiptPath, "wx", 0o600);
+    checkRequestPin(expected, qaPin, expectedRequestSha256);
+    receiptFile = await reserveReceipt(receiptPath);
+    const wallet = await createBuyer(expected, { signer, privateKey, maxUsdc, network, qaPin }, true, receiptFile);
     const quote = await quoteMcp(client, structuredClone(params));
     checkPaymentResource(expected, quote.paymentRequired, true);
     const payload = await wallet.createPaymentPayload(quote.paymentRequired);
@@ -158,8 +159,8 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`FetchDelta MCP client ${CLIENT_VERSION} (Node.js 22+)
   tools
   preview <url>
-  preview market [--service fetchdelta]
-  preview|inspect|pay data-qa --record <public-record.json> [--edition <hash>] [--receipt <file> for pay]
+  preview market [--service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
+  preview|inspect|pay data-qa (--record <file> | --records <file> --pick <recordSha256>) [--edition <hash>] [--receipt <file> for pay]
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
@@ -171,7 +172,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay x402-market [--edition <hash>]
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
   inspect|pay resolve <url> [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
-  pay <action> <url> [url...] [--receipt <file>]
+  pay <action> [same arguments as inspect] [--request-sha256 <hash from fetchdelta prepare>] [--receipt <file>]
   poll <receipt-file>
 
 Only pay can sign. Watch purchases require --receipt; tokens are never printed.
@@ -198,8 +199,9 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     } else if (mode === "preview" && action === "weather") {
       result = await client.callTool({ name: "preview_weather", arguments: callParams(baseUrl, action, args).arguments });
     } else if (mode === "preview" && action === "market") {
-      if (args.length && (args.length !== 2 || args[0] !== "--service")) throw new Error("Use preview market [--service <slug>].");
-      result = await client.callTool({ name: "preview_market", arguments: callParams(baseUrl, "x402-scout", args).arguments });
+      const { payTo, ...input } = marketPreviewArgs(args);
+      result = await client.callTool({ name: "preview_market", arguments: input });
+      if (input.host) checkSellerHost(result.structuredContent, input.host, payTo);
     } else if (mode === "preview") {
       if (!action || args.length) throw new Error("Use preview <url>.");
       result = await client.callTool({ name: "preview_page", arguments: { url: action } });
@@ -207,14 +209,11 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       if (!action || args.length) throw new Error("Use poll <receipt-file>.");
       result = await pollMcp(client, JSON.parse(await readFile(action, "utf8")), baseUrl);
     } else {
-      const index = args.indexOf("--receipt");
-      const receiptPath = index < 0 ? undefined : args[index + 1];
-      if (index >= 0 && (!receiptPath || index !== args.length - 2)) throw new Error("Use --receipt <file> after the URLs.");
-      const options = index < 0 ? args : args.slice(0, index);
+      const { urls: options, receiptPath, expectedRequestSha256 } = purchaseArgs(mode, args);
       const urls = action === "data-qa" ? await readQaRecord(options) : options;
       result = mode === "inspect" ? await inspectMcp(client, baseUrl, action, urls) : await payMcp(client, baseUrl, action, urls, {
         privateKey: process.env.EVM_PRIVATE_KEY, maxUsdc: process.env.MAX_PAYMENT_USDC || prices[action],
-        network: process.env.PAYMENT_NETWORK || "eip155:8453", receiptPath,
+        network: process.env.PAYMENT_NETWORK || "eip155:8453", receiptPath, expectedRequestSha256,
       });
     }
     console.log(JSON.stringify(result, null, 2));

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-import { open, readFile, realpath } from "node:fs/promises";
+import { lstat, open, readFile, realpath, rename, unlink } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.19.0";
+export const CLIENT_VERSION = "0.20.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -26,6 +26,8 @@ const USDC = {
 };
 const BASE_RECEIVER = "0x788aa4a08da3025c5b5a68be80752ca244e73158";
 const isService = value => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,159}$/.test(value);
+const isHost = value => typeof value === "string" && value.length <= 253 &&
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(value);
 
 function validateBaseUrl(baseUrl) {
   const url = new URL(baseUrl);
@@ -180,15 +182,47 @@ export async function previewPage(baseUrl, targetUrl, fetchImpl = fetch) {
   }));
 }
 
+export function marketPreviewArgs(args) {
+  if (!args.length) return {};
+  if (args.length === 2 && args[0] === "--service" && isService(args[1])) return { service: args[1] };
+  if (args[0] === "--host" && isHost(args[1])) {
+    if (args.length === 2) return { host: args[1] };
+    if (args.length === 4 && args[2] === "--pay-to" && /^0x[0-9a-f]{40}$/i.test(args[3])) {
+      return { host: args[1], payTo: args[3] };
+    }
+  }
+  throw new Error("Use preview market [--service <slug> | --host <lowercase hostname> [--pay-to <Base USDC recipient>]].");
+}
+
+export function checkSellerHost(data, host, payTo) {
+  const seller = data?.selection;
+  if (!isHost(host) || !isService(seller?.service) || seller.listedHost !== host ||
+      typeof seller.observedPayTo !== "string" || !/^0x[0-9a-f]{40}$/.test(seller.observedPayTo) ||
+      /^0x0+$/.test(seller.observedPayTo)) throw new Error("No matching seller hostname and payout.");
+  if (payTo !== undefined && (typeof payTo !== "string" || payTo.toLowerCase() !== seller.observedPayTo)) {
+    throw new Error("Base USDC recipient differs from the listed payout. Stop before payment.");
+  }
+  const endpoint = buildEndpoint("https://fetchdelta.com", "x402-scout", ["--service", seller.service]);
+  checkMarketPreview(endpoint, data);
+}
+
 export async function previewMarket(baseUrl, fetchImpl = fetch, service = null) {
   const url = new URL("/api/x402-market/preview", validateBaseUrl(baseUrl));
-  if (service !== null) {
+  const host = service?.host;
+  if (host !== undefined) {
+    if (!isHost(host) || Object.keys(service).some(k => k !== "host" && k !== "payTo")) {
+      throw new Error("Expected one lowercase API hostname.");
+    }
+    url.searchParams.set("host", host);
+  } else if (service !== null) {
     if (!isService(service)) throw new Error("Invalid service slug.");
     url.searchParams.set("service", service);
   }
-  return readJsonResponse(await fetchImpl(url, {
+  const data = await readJsonResponse(await fetchImpl(url, {
     headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30000),
   }));
+  if (host !== undefined) checkSellerHost(data, host, service.payTo);
+  return data;
 }
 
 export async function previewGpu(endpoint, fetchImpl = fetch) {
@@ -197,6 +231,17 @@ export async function previewGpu(endpoint, fetchImpl = fetch) {
   return readJsonResponse(await fetchImpl(url, {
     headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30000),
   }));
+}
+
+function matchesGpuModel(requested, row) {
+  if (typeof row?.model !== "string" || typeof requested !== "string") return false;
+  const family = row.model.replace(/^(a100|h100|h200|v100)-.*$/, "$1")
+    .replace(/^(b200|b300)-sxm$/, "$1").replace(/^rtx-pro-6000-(server|workstation)$/, "rtx-pro-6000");
+  const id = requested.replace(/^amd-(?=mi\d|rx-|radeon-)/, "")
+    .replace(/^nvidia-(?!mi\d|rx-|radeon-|gaudi)/, "")
+    .replace(/^a(2000|4000|5000|6000)$/, "rtx-a$1").replace(/^intel-gaudi2$/, "gaudi-2");
+  return [requested, id].some(key => key === row.model || key === family ||
+    (["a100", "v100"].includes(family) && key === family + "-" + row.vramGb));
 }
 
 function matchesGpuWorkload(endpoint, result, rows) {
@@ -208,7 +253,7 @@ function matchesGpuWorkload(endpoint, result, rows) {
     q.market === (params.get("market") ?? "on_demand") &&
     q.minVram === (params.has("minVram") ? Number(params.get("minVram")) : null) &&
     q.placement === placement && Array.isArray(rows) && rows.length > 0 &&
-    rows.every(row => row?.market === q.market && row.vramGb >= (q.minVram ?? 0) &&
+    rows.every(row => matchesGpuModel(q.model, row) && row.market === q.market && row.vramGb >= (q.minVram ?? 0) &&
       Number.isInteger(row.unitGpus) && row.unitGpus > 0 && row.units === Math.ceil(q.gpus / row.unitGpus) &&
       (placement !== "single_node" || row.units === 1));
 }
@@ -281,25 +326,101 @@ export function qaRequest(input) {
     if (!text(value)) throw new Error("Invalid MCP field.");
     profile[key] = value;
   }
-  const body = { record: { name: record.name, protocols, skills: [...new Set(skills)], profile }, edition };
+  const body = { record: { name: record.name, protocols, skills: [...new Set(skills)], profile } };
+  if (edition !== undefined) body.edition = edition;
   if (Buffer.byteLength(JSON.stringify(body)) > 16384) throw new Error("Record exceeds 16 KiB.");
   return body;
 }
 
-export async function readQaRecord(args) {
-  if (args[0] !== "--record" || !args[1] || !(args.length === 2 ||
-      (args.length === 4 && args[2] === "--edition" && isHash(args[3])))) {
-    throw new Error("Use data-qa --record <public-record.json> [--edition <hash>].");
-  }
-  const file = await open(args[1], "r");
+async function readQaBytes(path, limit, error) {
+  const file = await open(path, "r");
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.size > 16384) throw new Error("Expected a JSON record file up to 16 KiB.");
-    let record;
-    try { record = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await file.readFile())); }
-    catch { throw new Error("Invalid data-qa JSON record file."); }
-    return qaRequest({ record, edition: args[3] });
+    if (!stat.isFile() || stat.size > limit) throw new Error(error);
+    const data = Buffer.alloc(stat.size + 1);
+    const { bytesRead } = await file.read(data);
+    if (bytesRead !== stat.size) throw new Error("File changed or incomplete. Read it again.");
+    return data.subarray(0, bytesRead);
   } finally { await file.close(); }
+}
+
+async function readQaFile(path, batch) {
+  const bytes = await readQaBytes(path, batch ? 4 * 1024 * 1024 : 16384,
+    batch ? "Expected a directory file up to 4 MiB." : "Expected a JSON record file up to 16 KiB.");
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+  catch { throw new Error("Invalid UTF-8 data-qa file."); }
+}
+
+function qaRows(text) {
+  let doc;
+  try { doc = JSON.parse(text); }
+  catch {
+    const lines = text.trim().split(/\r?\n/);
+    if (lines.length > 5000) throw new Error("At most 5000 directory rows.");
+    try { doc = lines.map(line => JSON.parse(line)); }
+    catch { throw new Error("Invalid data-qa JSON or JSONL directory."); }
+  }
+  const rows = Array.isArray(doc) ? doc :
+    Array.isArray(doc?.agents) && !doc.results ? doc.agents :
+    Array.isArray(doc?.results) && !doc.agents ? doc.results :
+    doc?.protocols && !doc.agents && !doc.results ? [doc] : null;
+  if (!rows || rows.length > 5000) throw new Error("Expected up to 5000 records as JSON, agents, results or JSONL.");
+  return rows;
+}
+
+// Keep directory metadata local. Selection uses the same projected record
+// digest that the free preview and the paid report independently recompute.
+function qaCandidates(rows) {
+  const unique = new Map(), skipped = { notT1: 0, invalid: 0, duplicate: 0 };
+  for (const [i, source] of rows.entries()) {
+    if (source?.depth !== 1) { skipped.notT1++; continue; }
+    let record;
+    try { ({ record } = qaRequest({ record: source })); }
+    catch { skipped.invalid++; continue; }
+    const recordSha256 = sha256(JSON.stringify(record));
+    if (unique.has(recordSha256)) { skipped.duplicate++; continue; }
+    unique.set(recordSha256, { row: i + 1, recordSha256, record });
+  }
+  return { unique, skipped };
+}
+
+export async function shortlistQa(args, date = new Date()) {
+  if (args[0] !== "--records" || !args[1] || !(args.length === 2 ||
+      (args.length === 4 && args[2] === "--limit" && /^(?:[1-9]|10)$/.test(args[3])))) {
+    throw new Error("Use shortlist data-qa --records <file> [--limit 1..10].");
+  }
+  const limit = Number(args[3] ?? 3);
+  const rows = qaRows(await readQaFile(args[1], true));
+  const { unique, skipped } = qaCandidates(rows);
+  const day = date.toISOString().slice(0, 10);
+  const ranked = Array.from(unique.values(), ({ row, recordSha256, record }) => ({
+    row, recordSha256, protocols: Object.keys(record.protocols), skills: record.skills.length,
+    rank: sha256(day + ":" + recordSha256),
+  }));
+  ranked.sort((a, b) => a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0);
+  const selected = ranked.slice(0, limit).map(({ rank, ...item }) => item);
+  const unitUsdc = prices["data-qa"];
+  return { day, rows: rows.length, eligible: unique.size, skipped, selected, unitUsdc,
+    ifAllPurchasedUsdc: (Number(unitUsdc) * selected.length).toFixed(2), offline: true };
+}
+
+export async function readQaRecord(args) {
+  const batch = args[0] === "--records";
+  const n = batch ? 4 : 2;
+  if (!args[1] || (batch ? args[2] !== "--pick" || !isHash(args[3]) : args[0] !== "--record") ||
+      !(args.length === n || (args.length === n + 2 && args[n] === "--edition" && isHash(args[n + 1])))) {
+    throw new Error("Use data-qa --record <file> or --records <file> --pick <recordSha256> [--edition <hash>].");
+  }
+  const text = await readQaFile(args[1], batch);
+  let record;
+  if (batch) {
+    record = qaCandidates(qaRows(text)).unique.get(args[3])?.record;
+    if (!record) throw new Error("T1 record missing or changed. Run shortlist again. No payment attempted.");
+  } else {
+    try { record = JSON.parse(text); }
+    catch { throw new Error("Invalid data-qa JSON record file."); }
+  }
+  return qaRequest({ record, edition: args[n + 1] });
 }
 
 const qaInit = body => ({
@@ -316,7 +437,23 @@ export async function previewQa(baseUrl, input, fetchImpl = fetch) {
 export function pinQa(body, preview) {
   const recordSha256 = sha256(JSON.stringify(body.record));
   const kinds = Object.keys(body.record.protocols);
+  const fields = ["name", ...kinds.map(k => "protocols." + k),
+    ...Object.keys(body.record.profile || {}).map(k => "profile." + k)];
+  const skillCount = body.record.skills?.length || 0;
+  const sources = preview?.sources;
+  if (Array.isArray(sources) && kinds.length === 1 && kinds[0] === "mcp" &&
+      sources.length === 2 && !sources[0]?.sha256 && sources[1]?.relatedTo === "mcp" &&
+      isHash(sources[1].sha256) && ["/.well-known/agent-card.json", "/.well-known/agent.json"]
+        .some(path => sources[1].url === new URL(path, body.record.protocols.mcp).href)) {
+    kinds.push("a2a");
+  }
   if (!isHash(preview?.edition) || preview.recordSha256 !== recordSha256 ||
+      !Number.isSafeInteger(preview.comparable) || preview.comparable < 1 ||
+      preview.fields !== fields.length + skillCount || preview.fields < preview.comparable ||
+      !Array.isArray(preview.comparableFields) || preview.comparableFields.length > fields.length ||
+      !preview.comparableFields.every((name, i, list) => fields.includes(name) && list.indexOf(name) === i) ||
+      !Number.isInteger(preview.comparableSkills) || preview.comparableSkills < 0 || preview.comparableSkills > skillCount ||
+      preview.comparableFields.length + preview.comparableSkills !== preview.comparable ||
       (body.edition && preview.edition !== body.edition) || !Number.isInteger(preview.remainingToday) ||
       preview.remainingToday < 1 || !Array.isArray(preview.sources) || preview.sources.length !== kinds.length ||
       !preview.sources.some(s => isHash(s?.sha256)) || !preview.sources.every((s, i) => s?.kind === kinds[i])) {
@@ -326,7 +463,8 @@ export function pinQa(body, preview) {
     throw new Error("Partial card coverage. Review the sources, then explicitly supply the edition to accept.");
   }
   body.edition = preview.edition;
-  return { recordSha256, edition: preview.edition, fields: preview.fields };
+  return { recordSha256, edition: preview.edition, fields: preview.fields,
+    comparableFields: [...preview.comparableFields], comparableSkills: preview.comparableSkills };
 }
 
 export function verifyQaReport(body, pin) {
@@ -336,11 +474,56 @@ export function verifyQaReport(body, pin) {
       !Array.isArray(body.findings) || !body.findings.length || body.findings.length !== pin.fields ||
       sha256(JSON.stringify([body.recordSha256, body.sources, body.findings])) !== pin.edition) return false;
   const counts = { match: 0, different: 0, unknown: 0, not_observed: 0 };
+  const fields = [];
+  let skills = 0;
   for (const row of body.findings) {
-    if (typeof row?.state !== "string" || !Object.hasOwn(counts, row.state) || !Array.isArray(row.evidence)) return false;
+    if (typeof row?.field !== "string" || typeof row.state !== "string" ||
+        !Object.hasOwn(counts, row.state) || !Array.isArray(row.evidence)) return false;
     counts[row.state]++;
+    if (row.state === "match" || row.state === "different") {
+      if (row.field.startsWith("skills[")) skills++;
+      else fields.push(row.field);
+    }
   }
+  // Older receipts only pinned the complete report hash, not the coverage summary.
+  if ((pin.comparableFields !== undefined || pin.comparableSkills !== undefined) &&
+      (pin.comparableSkills !== skills || JSON.stringify(pin.comparableFields) !== JSON.stringify(fields))) return false;
   return Object.keys(counts).every(state => body.totals?.[state] === counts[state]);
+}
+
+// Never fetch receipt URLs or use them as paths. Evidence names only
+// fixed keys and array indices, a restricted subset of JSON Pointer.
+export function auditQaEvidence(body, pin, cards) {
+  if (!verifyQaReport(body, pin)) throw new Error("Invalid card comparison. Do not repurchase.");
+  const docs = new Map();
+  for (const source of body.sources) {
+    if (!source.sha256) continue;
+    const kind = source.kind;
+    if (!["a2a", "mcp"].includes(kind) || docs.has(kind)) throw new Error("Invalid card source.");
+    const bytes = cards?.[kind];
+    if (!(bytes instanceof Uint8Array) || bytes.length > 262144 || bytes.length !== source.bytes ||
+        sha256(bytes) !== source.sha256) throw new Error("Missing or different " + kind + " card bytes. Do not repurchase.");
+    try { docs.set(kind, JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))); }
+    catch { throw new Error("Invalid card JSON."); }
+  }
+  if (Object.keys(cards).some(key => !docs.has(key))) throw new Error("Unexpected card file.");
+  let matchedPointers = 0;
+  for (const { evidence, state } of body.findings) {
+    if (!evidence.length && ["match", "different"].includes(state)) throw new Error("Missing evidence.");
+    for (const row of evidence) {
+      const { card, pointer, value } = row || {};
+      let actual = docs.get(card);
+      if (typeof value !== "string" || typeof pointer !== "string" ||
+          !/^(?:\/(?:[A-Za-z]+|0|[1-9][0-9]{0,3})){1,6}$/.test(pointer)) throw new Error("Invalid evidence pointer.");
+      for (const part of pointer.slice(1).split("/")) {
+        if (!actual || typeof actual !== "object" || !Object.hasOwn(actual, part)) throw new Error("Missing evidence path.");
+        actual = actual[part];
+      }
+      if (actual !== value) throw new Error("Evidence differs from the saved card. Do not repurchase.");
+      matchedPointers++;
+    }
+  }
+  return { matchedCards: [...docs.keys()], matchedPointers };
 }
 
 function validPriceRow(row) {
@@ -537,13 +720,16 @@ export function verifyGpuOffers(body, bytes) {
     const p = offers.get(row.instance);
     if (!p || p.currency !== "USD" || p.pricing !== market || row.market !== market ||
         p.fresh !== true || p.in_stock !== true || p.reseller !== false || p.via !== null ||
-        p.cloud_type !== "datacenter" || !p.price_per_hour || p.gpu_id.includes("-mig-")) {
+        p.cloud_type !== "datacenter" || !p.price_per_hour || p.gpu_id.includes("-mig-") ||
+        !Number.isSafeInteger(p.vram_gb) || p.vram_gb < 1 || !p.gpu_id.endsWith("-" + p.vram_gb + "gb")) {
       throw new Error("GPU offer absent or ineligible in source.");
     }
     const model = p.gpu_id.replace(/-\d+gb$/, "").replace(/^(a100|v100)-(pcie|sxm)$/, "$1-$2-" + p.vram_gb);
     const units = Math.ceil(gpus / p.gpu_count);
     const rate = Number((p.gpu_count * p.price_per_hour).toFixed(8));
-    if (row.providerId !== p.provider_id || row.provider !== p.provider_name ||
+    if (!matchesGpuModel(body.query.model, row) || p.vram_gb < (body.query.minVram ?? 0) ||
+        (body.query.placement === "single_node" && units !== 1) ||
+        row.providerId !== p.provider_id || row.provider !== p.provider_name ||
         row.sourceUrl !== new URL(p.provider_url).href || row.confirmedAt !== new Date(p.checked_at).toISOString() ||
         row.region !== (p.regions.length === 1 ? p.regions[0].id : null) ||
         row.model !== model || row.vramGb !== p.vram_gb || row.unitGpus !== p.gpu_count ||
@@ -666,7 +852,25 @@ export function checkMarketPreview(endpoint, preview) {
   if (!/^[a-f0-9]{64}$/.test(preview?.edition)) throw new Error("No valid market edition.");
   const pinned = endpoint.searchParams.get("edition");
   if (pinned && pinned !== preview.edition) throw new Error("Edition changed. Inspect the free market preview before paying.");
+  const scout = endpoint.pathname === "/api/x402-scout" && !service;
+  const checksum = scout ? preview.scoutChecksums?.[category] : undefined;
+  if (scout && !isHash(checksum)) throw new Error("Missing category scout checksum. Check the free preview before paying.");
   endpoint.searchParams.set("edition", preview.edition);
+  return checksum;
+}
+
+export function verifyMarket(body, pin) {
+  if (!isHash(pin?.edition) || body?.edition !== pin.edition || !Array.isArray(body.ranking)) return false;
+  if (pin.action === "x402-scout") {
+    const group = body.benchmark;
+    return isHash(pin.scoutSha256) && typeof pin.category === "string" && group?.category === pin.category &&
+      Number.isSafeInteger(group.qualified) && group.qualified > 0 && body.ranking.length === Math.min(group.qualified, 10) &&
+      sha256(JSON.stringify(body)) === pin.scoutSha256;
+  }
+  const { edition, ...data } = body;
+  return pin.action === "x402-market" && data.market?.category === "All" &&
+    data.market.qualified === data.ranking.length && data.ranking.length > 0 && Array.isArray(data.categories) &&
+    sha256(JSON.stringify(data)) === edition;
 }
 
 export function verifySeller(body, service, edition) {
@@ -739,10 +943,126 @@ function checkAuthorization(endpoint, paymentRequired, offer, mcp) {
   }
 }
 
+// ERC-3009 AuthorizationUsed(address,bytes32) and ERC-20 Transfer(address,address,uint256).
+const AUTH_USED = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5";
+const TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+// Reconcile a locally supplied RPC receipt. Matching event bytes cannot
+// establish that the node is trustworthy, the block is final or delivery worked.
+export function matchPaymentReceipt(attempt, rpc) {
+  const a = attempt?.authorization;
+  const tx = rpc?.jsonrpc === "2.0" && !rpc.error ? rpc.result : rpc;
+  const lower = s => typeof s === "string" ? s.toLowerCase() : "";
+  const hash = s => /^0x[0-9a-f]{64}$/.test(lower(s));
+  const quantity = s => typeof s === "string" && /^0x(?:0|[1-9a-f][0-9a-f]{0,63})$/i.test(s);
+  const address = s => /^0x[0-9a-f]{40}$/.test(lower(s)) && !/^0x0+$/.test(lower(s));
+  const product = Object.values(PRODUCTS).find(p => p.path === a?.operation);
+  if (!product || !address(a.from) || !address(a.to) || !hash(a.nonce) || typeof a.network !== "string" ||
+      !Object.hasOwn(USDC, a.network) ||
+      typeof a.value !== "string" || !paymentPolicy(product.price, a.network)(2, [{
+        scheme: "exact", network: a.network, asset: a.asset, payTo: a.to, amount: a.value,
+      }]).length) throw new Error("Missing or invalid FetchDelta authorization record.");
+  const mismatch = () => { throw new Error("No matching authorization and transfer. Outcome unknown; do not retry."); };
+  if (tx?.status !== "0x1" || !hash(tx.transactionHash) || !hash(tx.blockHash) || !quantity(tx.blockNumber) ||
+      (tx.chainId !== undefined && (!quantity(tx.chainId) || BigInt(tx.chainId) !== BigInt(a.network.slice(7)))) ||
+      (attempt.payment && lower(attempt.payment.transaction) !== lower(tx.transactionHash)) ||
+      !Array.isArray(tx.logs)) mismatch();
+  const topic = addr => "0x" + lower(addr).slice(2).padStart(64, "0");
+  const event = (log, signature, second, data) => log?.removed === false &&
+    lower(log.address) === USDC[a.network] && lower(log.transactionHash) === lower(tx.transactionHash) &&
+    lower(log.blockHash) === lower(tx.blockHash) && log.blockNumber === tx.blockNumber && quantity(log.logIndex) &&
+    Array.isArray(log.topics) && log.topics.length === 3 && lower(log.topics[0]) === signature &&
+    lower(log.topics[1]) === topic(a.from) && lower(log.topics[2]) === second && lower(log.data) === data;
+  const used = tx.logs.filter(log => event(log, AUTH_USED, lower(a.nonce), "0x"));
+  if (used.length !== 1) mismatch();
+  const next = BigInt(used[0].logIndex) + 1n;
+  const transfer = tx.logs.filter(log => quantity(log?.logIndex) && BigInt(log.logIndex) === next);
+  if (transfer.length !== 1 || !event(transfer[0], TRANSFER, topic(a.to),
+    "0x" + BigInt(a.value).toString(16).padStart(64, "0"))) mismatch();
+  return { matched: true, network: a.network, transaction: tx.transactionHash, blockHash: tx.blockHash,
+    blockNumber: tx.blockNumber, amount: a.value, finalityChecked: false, deliveryChecked: false };
+}
+
+// Same identity for HTTP and MCP. Stable sorting preserves repeated URL
+// order for multi-page requests without retaining targets in the checkpoint.
+export function requestSha256(endpoint, qaPin) {
+  const url = new URL(endpoint);
+  url.searchParams.sort();
+  if (url.pathname === PRODUCTS["data-qa"].path) {
+    if (!isHash(qaPin?.recordSha256) || !isHash(qaPin.edition)) throw new Error("Missing card request pin.");
+    return sha256(JSON.stringify(["POST", url.href, qaPin.recordSha256, qaPin.edition]));
+  }
+  return sha256(JSON.stringify(["GET", url.href]));
+}
+
+// Check the fully pinned request, after free previews but before the wallet
+// or receipt file is touched. Price and network limits still apply separately.
+export function checkRequestPin(endpoint, qaPin, expectedRequestSha256) {
+  if (expectedRequestSha256 !== undefined &&
+      (!isHash(expectedRequestSha256) || expectedRequestSha256 !== requestSha256(endpoint, qaPin))) {
+    throw new Error("Request does not match the prepared requestSha256. No payment attempted.");
+  }
+}
+
+export function purchaseArgs(mode, args) {
+  const index = args.findIndex(v => v === "--receipt" || v === "--request-sha256");
+  if (index < 0) return { urls: args };
+  const options = { urls: args.slice(0, index) };
+  for (let i = index; i < args.length; i += 2) {
+    const flag = args[i], value = args[i + 1];
+    if (mode === "pay" && flag === "--request-sha256" && !options.expectedRequestSha256 && isHash(value)) {
+      options.expectedRequestSha256 = value;
+    } else if (mode === "pay" && flag === "--receipt" && !options.receiptPath && value && !value.startsWith("--")) {
+      options.receiptPath = value;
+    } else {
+      throw new Error("Only pay accepts --request-sha256 <64 lowercase hex> and --receipt <file>, once each at the end.");
+    }
+  }
+  return options;
+}
+
+// A signed request can settle even when the response never reaches us. Sync
+// its correlation fields before releasing the signature, then replace the
+// pending record only once we have a complete receipt on the same filesystem.
+export async function reserveReceipt(path) {
+  if (!path) return null;
+  const file = await open(path, "wx", 0o600);
+  return {
+    async checkpoint(operation, network, { domain, message }, requestHash) {
+      const { from, to, value, validAfter, validBefore, nonce } = message;
+      this.authorization = { operation, requestSha256: requestHash, network, asset: domain.verifyingContract,
+        from, to, value: String(value), validAfter: String(validAfter), validBefore: String(validBefore), nonce };
+      await file.writeFile(JSON.stringify({ settlement: "unknown", authorization: this.authorization }, null, 2) + "\n");
+      await file.sync();
+    },
+    async save(receipt) {
+      const temp = path + "." + randomUUID() + ".tmp";
+      const next = await open(temp, "wx", 0o600);
+      try {
+        try {
+          await next.writeFile(JSON.stringify({ ...receipt, authorization: this.authorization }, null, 2) + "\n");
+          await next.sync();
+        } finally {
+          await next.close();
+        }
+        const reserved = await file.stat({ bigint: true });
+        const current = await lstat(path, { bigint: true });
+        if (reserved.ino !== current.ino || reserved.dev !== current.dev) throw new Error("Receipt path changed.");
+        await rename(temp, path);
+      } catch (error) {
+        await unlink(temp).catch(() => {});
+        throw error;
+      }
+    },
+    close: () => file.close(),
+  };
+}
+
 // Pass only the typed-data capability to the SDK, never a wallet's transaction methods.
-export async function createBuyer(endpoint, { signer, privateKey, maxUsdc, network = "eip155:8453" }, mcp = false) {
+export async function createBuyer(endpoint, { signer, privateKey, maxUsdc, network = "eip155:8453", qaPin }, mcp = false, file) {
   if (signer != null && privateKey != null) throw new Error("Supply either signer or privateKey, not both.");
   const policy = purchasePolicy(endpoint, maxUsdc, network);
+  const requestHash = file && requestSha256(endpoint, qaPin);
   if (privateKey) {
     const { privateKeyToAccount } = await import("viem/accounts");
     signer = privateKeyToAccount(privateKey);
@@ -758,10 +1078,12 @@ export async function createBuyer(endpoint, { signer, privateKey, maxUsdc, netwo
   let signed = false;
   const scheme = new ExactEvmScheme({
     address,
-    signTypedData(data) {
+    async signTypedData(data) {
       if (signed || data.primaryType !== "TransferWithAuthorization") throw new Error("Unexpected payment signature request.");
       signed = true;
-      return signer.signTypedData(data);
+      const signature = await signer.signTypedData(data);
+      if (file) await file.checkpoint(endpoint.pathname, network, data, requestHash);
+      return signature;
     },
   });
   return new x402Client().register(network, scheme).registerPolicy(policy)
@@ -781,6 +1103,12 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   if (qaPin) receipt.previewQa = qaPin;
   if (endpoint.pathname === "/api/x402-scout" && endpoint.searchParams.has("service")) {
     receipt.previewSeller = { service: endpoint.searchParams.get("service"), edition };
+  } else if (endpoint.pathname === "/api/x402-scout") {
+    receipt.previewMarket = {
+      action: "x402-scout", edition, category: endpoint.searchParams.get("category") || "All", scoutSha256: expectedComparison,
+    };
+  } else if (endpoint.pathname === "/api/x402-market") {
+    receipt.previewMarket = { action: "x402-market", edition };
   }
   if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("tableSha256")) {
     receipt.previewTableSha256 = endpoint.searchParams.get("tableSha256");
@@ -800,6 +1128,8 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
     deliveryError ||= "Card comparison does not match the preview";
   } else if (receipt.previewSeller && !verifySeller(body, receipt.previewSeller.service, edition)) {
     deliveryError ||= "Seller report does not match the preview";
+  } else if (receipt.previewMarket && !verifyMarket(body, receipt.previewMarket)) {
+    deliveryError ||= "Market report does not match the preview";
   } else if (endpoint.pathname === "/api/weather" && (!verifyWeather(body, edition) ||
       (endpoint.searchParams.has("requireWindow") && !body.windowCount))) {
     deliveryError ||= "Forecast does not match the preview";
@@ -826,7 +1156,7 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
       (typeof body.access?.token !== "string" || !/^[0-9a-f]{64}$/i.test(body.access.token))) {
     deliveryError ||= "Paid watch response has no valid access token";
   }
-  if (expectedComparison) {
+  if (expectedComparison && endpoint.pathname.startsWith("/api/gpu-")) {
     if (endpoint.pathname === "/api/gpu-series") receipt.previewSeriesSha256 = expectedComparison;
     else receipt.previewComparisonSha256 = expectedComparison;
   }
@@ -836,8 +1166,11 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   }
   if (file) {
     try {
-      await file.writeFile(JSON.stringify(receipt, null, 2) + "\n");
-      await file.sync();
+      if (file.save) await file.save(receipt);
+      else {
+        await file.writeFile(JSON.stringify(receipt, null, 2) + "\n");
+        await file.sync();
+      }
     } catch {
       throw new Error(`Could not save the receipt for transaction ${tx}. Do not repurchase.`);
     }
@@ -857,7 +1190,7 @@ async function pinPurchase(endpoint, fetchImpl) {
     ? checkGpuPreview(endpoint, await previewGpu(endpoint, fetchImpl)) : undefined;
   if (endpoint.pathname === "/api/weather") checkWeatherPreview(await previewWeather(endpoint, fetchImpl), endpoint);
   if (["/api/x402-scout", "/api/x402-market"].includes(endpoint.pathname)) {
-    checkMarketPreview(endpoint, await previewMarket(endpoint.origin, fetchImpl, endpoint.searchParams.get("service")));
+    return checkMarketPreview(endpoint, await previewMarket(endpoint.origin, fetchImpl, endpoint.searchParams.get("service")));
   }
   return expectedComparison;
 }
@@ -881,15 +1214,20 @@ export async function preparePurchase(baseUrl, action, args = [], {
   checkAuthorization(endpoint, paymentRequired, offer);
   const { asset, amount, payTo, scheme, maxTimeoutSeconds } = offer;
   return {
-    action, method: body ? "POST" : "GET", url: endpoint.href, paid: false, x402Version: 2,
+    action, method: body ? "POST" : "GET", url: endpoint.href, requestSha256: requestSha256(endpoint, qaPin),
+    paid: false, x402Version: 2,
     ...(body ? { body, contentType: "application/json", previewQa: qaPin } : {}),
     scheme, network, asset, payTo, amount, usdc: String(Number(amount) / 1e6), maxTimeoutSeconds,
-    ...(action === "gpu-series" ? { seriesSha256: comparisonSha256 } : comparisonSha256 ? { comparisonSha256 } : {}),
+    ...(action === "gpu-series" ? { seriesSha256: comparisonSha256 } :
+      comparisonSha256 && action === "x402-scout" ? { scoutSha256: comparisonSha256 } :
+      comparisonSha256 ? { comparisonSha256 } : {}),
     requiresPrivateReceipt: action === "page-watch-30d" || action === "gpu-history",
   };
 }
 
-export async function payForRequest(endpoint, { signer, privateKey, maxUsdc, network, fetchImpl = fetch, receiptPath, input } = {}) {
+export async function payForRequest(endpoint, {
+  signer, privateKey, maxUsdc, network, fetchImpl = fetch, receiptPath, input, expectedRequestSha256,
+} = {}) {
   if (!signer && !privateKey) throw new Error("An authorized signer or privateKey is required for pay mode.");
   endpoint = validateBaseUrl(endpoint);
   if (!Object.values(PRODUCTS).some(p => p.path === endpoint.pathname)) throw new Error("Unknown paid operation.");
@@ -898,11 +1236,12 @@ export async function payForRequest(endpoint, { signer, privateKey, maxUsdc, net
   const requestBody = qa ? qaRequest(input) : undefined;
   const qaPin = qa && pinQa(requestBody, await previewQa(endpoint.origin, requestBody, fetchImpl));
   const expectedComparison = !qa && await pinPurchase(endpoint, fetchImpl);
-  const wallet = await createBuyer(endpoint, { signer, privateKey, maxUsdc, network });
-  const { wrapFetchWithPayment } = await import("@x402/fetch");
-  const paidFetch = wrapFetchWithPayment(fetchImpl, wallet);
-  const file = receiptPath ? await open(receiptPath, "wx", 0o600) : null;
+  checkRequestPin(endpoint, qaPin, expectedRequestSha256);
+  const file = await reserveReceipt(receiptPath);
   try {
+    const wallet = await createBuyer(endpoint, { signer, privateKey, maxUsdc, network, qaPin }, false, file);
+    const { wrapFetchWithPayment } = await import("@x402/fetch");
+    const paidFetch = wrapFetchWithPayment(fetchImpl, wallet);
     const response = await paidFetch(endpoint, {
       headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(90000),
       ...(qa ? qaInit(requestBody) : {}),
@@ -942,10 +1281,12 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`FetchDelta client ${CLIENT_VERSION} (Node.js 22+)
   discover
   preview <url>
-  preview market [--service fetchdelta]
-  preview|inspect|prepare|pay data-qa --record <public-record.json> [--edition <hash>] [--receipt <file> for pay]
-  audit data-qa --receipt <file> (offline)
+  preview market [--service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
+  shortlist data-qa --records <directory.json> [--limit 1..10] (T1 only, offline)
+  preview|inspect|prepare|pay data-qa (--record <file> | --records <file> --pick <recordSha256>) [--edition <hash>] [--receipt <file> for pay]
+  audit data-qa --receipt <file> [--a2a-card <file>] [--mcp-card <file>] (offline)
   audit seller --receipt <file> (offline)
+  audit market --receipt <file> (offline, full report or category scout)
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
   audit gpu [same options, or --receipt <gpu-prices-receipt>] (read-only)
   audit pricing-snapshot --receipt <file> (offline)
@@ -963,7 +1304,8 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay x402-market [--edition <hash>]
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
   prepare <action> [same arguments as inspect] (unpaid, checked URL and amount)
-  pay <action> <url> [url...] [--receipt <file>]
+  reconcile <private-receipt-file> <rpc-transaction-receipt-file> (offline, no finality check)
+  pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>]
   poll <receipt-file>
 
 Watch purchases require --receipt. The private token is stored with mode 0600.
@@ -972,12 +1314,34 @@ Environment: API_BASE_URL (default https://fetchdelta.com), EVM_PRIVATE_KEY,
 MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).`);
       return;
     }
+    if (mode === "reconcile") {
+      if (!action || args.length !== 1) throw new Error("Use reconcile <private-receipt-file> <rpc-transaction-receipt-file>.");
+      const read = async path => {
+        const content = await readFile(path, "utf8");
+        try { return JSON.parse(content); }
+        catch { throw new Error("Invalid receipt JSON. Outcome unknown; do not retry."); }
+      };
+      console.log(JSON.stringify(matchPaymentReceipt(await read(action), await read(args[0])), null, 2));
+      return;
+    }
+    if (mode === "shortlist" && action === "data-qa") {
+      console.log(JSON.stringify(await shortlistQa(args), null, 2));
+      return;
+    }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
     if (mode === "audit" && action === "data-qa") {
-      if (args.length !== 2 || args[0] !== "--receipt") throw new Error("Use audit data-qa --receipt <file>.");
+      const usage = "Use audit data-qa --receipt <file> [--a2a-card <file>] [--mcp-card <file>].";
+      if (!args[1] || args.length > 6 || args.length % 2 || args[0] !== "--receipt") throw new Error(usage);
       const { body, deliveryError, previewQa: pin } = JSON.parse(await readFile(args[1], "utf8"));
       if (deliveryError || !verifyQaReport(body, pin)) throw new Error("Invalid card comparison. Do not repurchase.");
-      console.log(JSON.stringify({ matchesSavedPreview: true, edition: pin.edition, totals: body.totals }));
+      const cards = {};
+      for (let i = 2; i < args.length; i += 2) {
+        const kind = args[i] === "--mcp-card" ? "mcp" : args[i] === "--a2a-card" ? "a2a" : null;
+        if (!kind || cards[kind] || !args[i + 1]) throw new Error(usage);
+        cards[kind] = await readQaBytes(args[i + 1], 262144, "Expected card bytes up to 256 KiB.");
+      }
+      const evidence = args.length > 2 ? auditQaEvidence(body, pin, cards) : undefined;
+      console.log(JSON.stringify({ matchesSavedPreview: true, edition: pin.edition, totals: body.totals, evidence }));
       return;
     }
     if (mode === "audit" && action === "markdown") {
@@ -985,6 +1349,16 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       const { body, deliveryError, previewMarkdownSha256 } = JSON.parse(await readFile(args[1], "utf8"));
       if (deliveryError || !verifyMarkdown(body, previewMarkdownSha256)) throw new Error("Invalid Markdown evidence. Do not repurchase.");
       console.log(JSON.stringify({ matchesSavedMarkdown: true, chars: body.markdown.length, markdownSha256: previewMarkdownSha256 }));
+      return;
+    }
+    if (mode === "audit" && action === "market") {
+      if (args.length !== 2 || args[0] !== "--receipt") throw new Error("Use audit market --receipt <file>.");
+      const { body, deliveryError, previewMarket } = JSON.parse(await readFile(args[1], "utf8"));
+      if (deliveryError || !verifyMarket(body, previewMarket)) {
+        throw new Error("Market report does not match the saved preview. Do not repurchase.");
+      }
+      const { action: product, category, edition } = previewMarket;
+      console.log(JSON.stringify({ matchesSavedPreview: true, product, category, edition, rows: body.ranking.length }));
       return;
     }
     if (mode === "audit" && action === "seller") {
@@ -1061,8 +1435,8 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
         return;
       }
       if (action === "market") {
-        if (args.length && (args.length !== 2 || args[0] !== "--service")) throw new Error("Use preview market [--service <slug>].");
-        console.log(JSON.stringify(await previewMarket(baseUrl, fetch, args[1]), null, 2));
+        const query = marketPreviewArgs(args);
+        console.log(JSON.stringify(await previewMarket(baseUrl, fetch, query.host ? query : query.service), null, 2));
         return;
       }
       if (!action || args.length) throw new Error("Use preview <url>.");
@@ -1082,10 +1456,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     if (!["inspect", "pay"].includes(mode)) throw new Error("Use discover, preview, inspect, prepare, pay, or poll.");
-    const receiptIndex = args.indexOf("--receipt");
-    const receiptPath = receiptIndex < 0 ? null : args[receiptIndex + 1];
-    if (receiptIndex >= 0 && (!receiptPath || receiptIndex !== args.length - 2)) throw new Error("Use --receipt <file> after the URLs.");
-    const urls = receiptIndex < 0 ? args : args.slice(0, receiptIndex);
+    const { urls, receiptPath, expectedRequestSha256 } = purchaseArgs(mode, args);
     const input = action === "data-qa" ? await readQaRecord(urls) : undefined;
     const endpoint = buildEndpoint(baseUrl, action, input ? [] : urls);
     if (mode === "inspect") {
@@ -1096,7 +1467,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     if (action === "gpu-history" && !receiptPath) throw new Error("Dataset purchases require --receipt <file> to retain the archive.");
     if (!process.env.EVM_PRIVATE_KEY) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
     const receipt = await payForRequest(endpoint, {
-      receiptPath, input,
+      receiptPath, input, expectedRequestSha256,
       privateKey: process.env.EVM_PRIVATE_KEY,
       maxUsdc: process.env.MAX_PAYMENT_USDC || PRODUCTS[action].price,
       network: process.env.PAYMENT_NETWORK || "eip155:8453",

@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.19.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.20.0
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.19.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.20.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.19.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.20.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.19.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.20.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -112,7 +112,22 @@ npx --no-install fetchdelta-mcp inspect data-qa --record record.json
 
 These calls cannot pay. The preview shows coverage and remaining capacity, not the paid findings. `prepare` returns the checked JSON body, version pin and a separate x402 quote. Provide at least one endpoint. The only other compared fields are `profile.mcp_server` and `profile.mcp_version`. Only the projected fields are sent. The service reads public card paths, not tools or arbitrary pages. No usable card means no sale. A partial report needs an explicit `--edition` after reviewing the sources. The limit is 10 purchases per UTC day; a preview does not reserve a place.
 
+For MCP-only records with a missing server card, an A2A card on the same origin that explicitly lists the exact endpoint can supply name and skill evidence. This additional source has `relatedTo: "mcp"`. It is still partial coverage: the MCP protocol, server name and version cannot be confirmed by an A2A declaration. Review the sources and supply the edition explicitly to accept partial evidence.
+
 For other clients use JSON `{record, edition?}` with `POST /api/data-qa/preview`, then send the same record and the returned edition to `POST /api/data-qa`. Use `preview_data_qa` then `data_qa` via MCP. Both FetchDelta buyers pin the preview automatically. In JavaScript pass `{ record }` as the third argument to `preparePurchase`, as the fourth argument to `payMcp`, or as the `input` option to `payForRequest(buildEndpoint(base, "data-qa"), options)`.
+
+Check `comparableFields` before authorizing a purchase. It lists exact field paths such as `protocols.mcp` and `profile.mcp_version`, without values or verdicts. If only `name` is comparable and you need an endpoint check, skip this record. `comparableSkills` is a count, not a list of matching skill names. The clients retain both fields in `previewQa` and verify them against delivery.
+
+### Spot-check a directory export
+
+For a local array, JSONL file or JSON object with `agents` or `results`, the offline shortlist accepts at most 5,000 rows and 4 MiB. It keeps records with numeric `depth: 1`, removes invalid and duplicate projected records, and samples by UTC date and digest. The default is three rows; `--limit` accepts 1 through 10. Only counts, row positions, protocol names, digests and a price estimate are printed. No reservation, request or payment is made.
+
+```sh
+npx --no-install fetchdelta shortlist data-qa --records directory.json --limit 3
+npx --no-install fetchdelta preview data-qa --records directory.json --pick <recordSha256>
+```
+
+Select one `recordSha256` from the shortlist. Only that record's public comparison fields leave the machine, never the whole export. Inspect the selected fields for secrets first. The same `--records ... --pick ...` pair replaces `--record ...` in both buyers. A changed record fails locally. The separately returned `edition` also pins the live cards. A daily sample can repeat a prior selection: skip previously checked digests unless a fresh check is warranted. There is no bulk payment command.
 
 Only with an approved wallet and budget, choose **one** transport. For example:
 
@@ -121,7 +136,15 @@ npx --no-install fetchdelta pay data-qa --record record.json --edition <preview-
 npx --no-install fetchdelta audit data-qa --receipt qa.json
 ```
 
-The offline audit checks the saved preview against the delivered record hash, sources, findings and totals. Follow JSON pointers to review specific differences. `not_observed` means a label wasn't found literally, not a missing capability. `unknown` means insufficient evidence. A changed pin fails before settlement. Never sign a second authorization after an uncertain payment. If your external wallet retained the original proof, the server can replay a cached receipt for that exact proof and request within 24 hours. The CLI does not save spending authorizations or retry automatically.
+The offline audit checks the saved preview against the delivered record hash, sources, findings and totals. No comparable fields means no sale. If you also have the original cards, supply every source with a SHA-256 (omit unavailable cards):
+
+```sh
+npx --no-install fetchdelta audit data-qa --receipt qa.json --a2a-card a2a.json --mcp-card mcp.json
+```
+
+Use the exact decoded response bytes, at most 256 KiB per file, not reformatted JSON. The audit checks byte counts, digests and each cited value at its JSON pointer. It never follows receipt URLs, runs tools or retrieves files from a network. It cannot prove who published a card or that it is still current. A changed card is not reason to pay again.
+
+`not_observed` means a label wasn't found literally, not a missing capability. `unknown` means insufficient evidence. A changed pin fails before settlement. Never sign a second authorization after an uncertain payment. If your external wallet retained the original proof, the server can replay a cached receipt for that exact proof and request within 24 hours. The CLI does not save signed proofs or retry automatically.
 
 ## Read a Page Without Paying for Changed Text
 
@@ -249,7 +272,9 @@ curl -fsS https://fetchdelta.com/a2a -H 'Content-Type: application/json' -H 'A2A
 
 ## GPU Rental Data
 
-The [free sample](https://fetchdelta.com/api/gpu-prices/preview) includes one rate, provider count, model IDs, dated sources, a weekly benchmark where supported, coverage, edition and archive metadata. Check dates before purchase. Neither product rents GPUs or confirms capacity.
+The [free sample](https://fetchdelta.com/api/gpu-prices/preview) includes one rate when available, provider count, model IDs, dated sources, a weekly benchmark where supported, coverage, edition and archive metadata. Check dates before purchase. These reports do not rent GPUs or confirm capacity.
+
+Use an exact rental ID from `models` (such as `h100-sxm`) or pass a weekly ID from `archive.models` unchanged (such as `nvidia-h100`). A weekly ID matches a rental family only if both exist in this edition. Never strip the vendor or substitute a different variant when `comparisonAvailable` is false. Use the same ID and options for the preview and purchase. United Compute listings with conflicting memory sizes are not ranked; `coverage.excludedVramConflicts`, when present, counts these exclusions across the edition.
 
 ### Verify a rate without paying
 
@@ -341,16 +366,24 @@ The [free JSON sample](https://fetchdelta.com/api/x402-market/preview) includes 
 
 With an authorized budget, use `fetchdelta pay x402-scout --category Data --edition <hash>` or `fetchdelta pay x402-market --edition <hash>`. Both buyers check availability and pin the preview edition before signing. An unavailable category or changed edition stops purchase. Store the edition with your results to skip duplicates across invocations. Reports are generated on demand and can be up to 36 hours old.
 
+For HTTP or MCP, add `--receipt market.json` at purchase time to recheck the result offline with `fetchdelta audit market --receipt market.json`. Both clients check the content automatically. With your own wallet, keep the free preview separately: for a category scout, compare the SHA-256 of the entire result with `scoutChecksums[category]` (default `All`). The unpaid `prepare` output calls it `scoutSha256`. For the full report, omit only the top-level `edition` and compare the hash with the preview edition. Use UTF-8 bytes of compact `JSON.stringify` in original key order, without a newline. In both cases the returned edition must match the one requested. This checks consistency, not source accuracy or settlement. Use `audit seller` for service-specific scouts.
+
 Rank uses trailing 30-day USD volume outside the top three paying addresses. Wallet counts may include tests and do not establish distinct customers or revenue. The underlying data has partial facilitator coverage. Data: [x402-list.com](https://x402-list.com/api/v1/services) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), adapted with filtering, ranking and cohort statistics. Retain the report's provenance when sharing it. The data license is separate from the client license.
 
 ### Does a seller see repeat payers?
 
-Use an x402-list.com slug, not an arbitrary wallet. These calls cost nothing:
+Start with the exact lowercase HTTPS **API hostname**, not a website alias, URL, wallet or secret. The free [host lookup](https://fetchdelta.com/api/x402-market/preview?host=fetchdelta.com) matches one x402-list.com service and cross-checks its listing. Shared hosts are ambiguous. A service slug is an alternative if you already know it. These calls cannot pay:
 
 ```sh
+npx --no-install fetchdelta preview market --host fetchdelta.com
+npx --no-install fetchdelta-mcp preview market --host fetchdelta.com
 npx --no-install fetchdelta preview market --service fetchdelta
 npx --no-install fetchdelta prepare x402-scout --service fetchdelta
 ```
+
+For an existing quote on Base mainnet in native USDC, append `--pay-to <recipient>` to either hostname preview. The client compares that public address locally; only the hostname goes to the preview API. A mismatch stops the command. Do not send an entire quote, a signed payment or a private key. A match does **not** establish identity, delivery, ownership, price or safety. If coverage is missing or ambiguous, stop. The free check is sufficient for a payout comparison.
+
+With HTTP or MCP, pass either `host` or `service` to the preview. In JavaScript use `previewMarket(base, fetch, { host, payTo })` for the local comparison. Check `selection.listedHost` and `selection.observedPayTo` against the original quote. For a repeat-sender analysis, pass only `selection.service` as `service` plus the preview's `edition` to the scout, never `host` or an address.
 
 In the [sample](https://fetchdelta.com/api/x402-market/preview?service=fetchdelta), check `selection.service`, dates, number of transfers and category. `observedPayTo` belongs to the seller being studied. **Never send it money.** Use only the FetchDelta quote. The preview has one 0.05 USDC scout offer, not a subscription. If needed and authorized, `fetchdelta pay x402-scout --service <slug> --edition <seller-edition> --receipt <new-file>` buys this analysis and the category benchmark in one call. Omit `--category`. MCP uses `preview_market` with `service`, then `x402_scout` with that service and edition.
 
@@ -370,7 +403,21 @@ npx --no-install fetchdelta poll watch.json
 
 Watch purchases require a new receipt file. It is created with owner-only permissions and never overwrites an existing receipt. The receipt contains a private bearer token; keep it out of logs and version control. Polling does not pay and sends the token only to the configured API origin. Watches check daily for 30 days, not in real time.
 
-An interrupted response or uncertain settlement is not permission to retry a purchase. With `--receipt`, a confirmed transaction with a failed delivery check is saved privately with `deliveryError`. The client still fails the command; do not treat that file as valid data. An empty reserved file alone cannot prove whether a payment happened. Retain transaction evidence and [report the problem](https://github.com/henrihallik/fetchdelta-client/issues) without posting keys or receipts.
+### If the connection drops
+
+Do not pay again. Use a new private `--receipt` path for each approved purchase. Both clients reserve it exclusively. Before sending a signed request they sync an `authorization` record with the operation, network, token, parties, atomic amount, validity interval and nonce, but no signature or private key. A confirmed settlement replaces this checkpoint with a receipt that retains the authorization. If a delivery check fails, the receipt also has `deliveryError`; do not use that result. An empty file or `settlement: "unknown"` does not prove a charge or a failure.
+
+Compare `authorization.requestSha256` with the `requestSha256` from your saved unpaid `prepare` output. This distinguishes same-price inputs without writing the URLs or profile into the pending file. The same pinned inputs produce the same hash over HTTP and MCP. Compare amounts and network separately. A digest is not a secret or proof of a transfer; keep it private. Use the nonce to distinguish repeated attempts at the same request.
+
+With a candidate [eth_getTransactionReceipt](https://docs.base.org/base-chain/api-reference/ethereum-json-rpc-api/eth_getTransactionReceipt) JSON response from a trusted node on the authorized network, compare the two files offline:
+
+```sh
+npx --no-install fetchdelta reconcile private-receipt.json transaction.json
+```
+
+This checks the [USDC authorization](https://eips.ethereum.org/EIPS/eip-3009) by payer and nonce, the following transfer by token, parties and amount, and the transaction hash if recorded. It does not contact a node, modify either file, or prove finality or delivery. Verify the network, canonical block hash and finality independently. A missing match or elapsed time alone is not proof of nonpayment. Keep uncertain outcomes unresolved; never authorize an automatic retry. [Report problems](https://github.com/henrihallik/fetchdelta-client/issues) without posting keys, tokens, signatures or receipt files.
+
+To stop a changed request **before** signing, pass the approved `requestSha256` from `fetchdelta prepare` as `--request-sha256 <hash>` at the end of either client's `pay` arguments, alongside `--receipt <file>`. In JavaScript use `expectedRequestSha256`. Both clients compare after any free previews and before opening the receipt. A change to the API origin, operation, input, or pinned edition requires a new review. This compares the request, not the fetched content of an unpinned URL. It does not replace checking the payment terms or authorizing a wallet. Keep the approved hash separate from untrusted input.
 
 ## JavaScript
 
@@ -386,7 +433,10 @@ async function buyForecast(walletClient, account) {
     address: account.address,
     signTypedData: data => walletClient.signTypedData({ ...data, account }),
   };
-  return payForRequest(new URL(quote.url), { signer, maxUsdc: '0.005' });
+  return payForRequest(new URL(quote.url), {
+    signer, maxUsdc: '0.005', expectedRequestSha256: quote.requestSha256,
+    receiptPath: 'forecast-receipt.json',
+  });
 }
 ```
 
@@ -401,6 +451,20 @@ The remote Streamable HTTP endpoint is `https://fetchdelta.com/mcp`. It exposes
 `preview_market`, `x402_scout`, `x402_market`, `preview_page`, `resolve`, `diff`, `pricing_snapshot`,
 `page_watch_30d`, `poll_watch`, `preview_data_qa` and `data_qa`. No API account or stored MCP session is needed.
 The hosted Cloudflare Worker provides MCP; the local Express app provides HTTP APIs only.
+
+### Codex: free previews only
+
+To expose just the catalog and free previews, use this optional [Codex MCP configuration](https://developers.openai.com/codex/mcp/). It is independent of the Markdown plugin above. Choose public inputs only: the server receives tool parameters and can fetch the public pages or cards you specify.
+
+```toml
+[mcp_servers.fetchdelta]
+url = "https://fetchdelta.com/mcp"
+enabled_tools = ["catalog", "preview_gpu", "preview_weather", "preview_market", "preview_page", "preview_data_qa"]
+```
+
+For example, call `preview_gpu` with `{"model":"h100","gpus":8,"hours":24}` and check `pricesAsOf` and `comparisonAvailable`. This setup needs no npm package, API key or wallet. If using the full tool list instead, `codex mcp add fetchdelta --url https://fetchdelta.com/mcp` registers the server without a tool filter. Neither configuration authorizes payments.
+
+### Standalone MCP buyer
 
 ```sh
 npx --no-install fetchdelta-mcp tools
@@ -460,7 +524,7 @@ The public discovery MCP endpoint is `https://api.cdp.coinbase.com/platform/v2/x
 {"urlSubstring":"fetchdelta.com","curatedOnly":false,"limit":20}
 ```
 
-As checked on 2026-09-24, Bazaar indexed `resolve` and `diff`, not the two newer products. A curated-only search returned no FetchDelta entries. Direct API endpoints work independently of catalog inclusion. Updated metadata and new entries depend on successful real settlements; this release does not fabricate purchases to seed the index.
+The [unfiltered-by-curation search](https://api.cdp.coinbase.com/platform/v2/x402/discovery/search?urlSubstring=fetchdelta.com&curatedOnly=false&limit=20) on 2026-12-16 returned `resolve`, `weather`, `gpu-prices`, `gpu-series` and `x402-scout`. The curated-only search returned no entries. Listings change. Use the direct catalog for all operations; inclusion is neither a recommendation nor evidence of customer demand.
 
 ## Limits And Configuration
 
