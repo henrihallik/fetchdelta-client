@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.18.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.19.0
 npx --no-install fetchdelta --help
 ```
 
@@ -21,17 +21,20 @@ The [skill index](https://fetchdelta.com/.well-known/agent-skills/index.json) co
 - [Find consecutive weather windows](https://fetchdelta.com/.well-known/agent-skills/find-weather-windows/SKILL.md)
 - [Research x402 demand and payer concentration](https://fetchdelta.com/.well-known/agent-skills/compare-x402-demand/SKILL.md)
 - [Read and monitor public HTML pages](https://fetchdelta.com/.well-known/agent-skills/monitor-public-pages/SKILL.md)
+- [Check a directory profile against public A2A and MCP cards](https://fetchdelta.com/.well-known/agent-skills/check-agent-cards/SKILL.md)
 
 With the Vercel skills CLI, list without installing: `npx skills add https://fetchdelta.com --list`. The guides also live in the public GitHub repository under `skills/`. No scripts are embedded in them.
 
+For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), use a full GitHub skill identifier such as `henrihallik/fetchdelta-client/skills/compare-gpu-rentals`. That identifier tracks the default branch. Review the current Markdown before installing. This is a community skill, not a Hermes endorsement.
+
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.18.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.19.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.18.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.19.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -46,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.18.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.19.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.

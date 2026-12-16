@@ -1,7 +1,7 @@
 {
   "name": "fetchdelta",
-  "version": "1.5.0",
-  "description": "Compare GPU rental costs, find weather windows, research x402 demand and extract public price tables. Free previews; purchases need separate USDC authorization.",
+  "version": "1.6.0",
+  "description": "Compare agent cards, GPU costs and price tables, find weather windows and research x402 demand. Free previews; purchases need separate USDC authorization.",
   "author": {
     "name": "FetchDelta",
     "url": "https://fetchdelta.com"
@@ -14,6 +14,7 @@
     "weather",
     "x402",
     "html-tables",
-    "price-monitoring"
+    "price-monitoring",
+    "agent-cards"
   ]
 }
