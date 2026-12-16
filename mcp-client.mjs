@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { open, readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkTablePin, checkWeatherPreview, CLIENT_VERSION, createBuyer, finishPurchase, pinPriceEvidence, prices, unpackGpu } from "./agent-client.mjs";
+import { buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview, CLIENT_VERSION, createBuyer, finishPurchase, pinPriceEvidence, prices, unpackGpu } from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
 
@@ -35,7 +35,8 @@ function callParams(baseUrl, action, urls, retainAccess = false) {
   return {
     name: action.replaceAll("-", "_"), arguments: action.startsWith("x402-") || action.startsWith("gpu-") || action === "weather"
       ? Object.fromEntries(endpoint.searchParams) : { urls: endpoint.searchParams.getAll("url"),
-        ...(endpoint.searchParams.has("tableSha256") ? { tableSha256: endpoint.searchParams.get("tableSha256") } : {}) },
+        ...(endpoint.searchParams.has("tableSha256") ? { tableSha256: endpoint.searchParams.get("tableSha256") } : {}),
+        ...(endpoint.searchParams.has("markdownSha256") ? { markdownSha256: endpoint.searchParams.get("markdownSha256") } : {}) },
     ...(retainAccess ? { _meta: {
       "com.fetchdelta/mcp-discovery": true,
       ...(action === "gpu-history" ? { "com.fetchdelta/retain-gpu-archive": true } : {}),
@@ -79,8 +80,8 @@ export async function payMcp(client, baseUrl, action, urls, {
       urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
     }
     const params = callParams(baseUrl, action, urls, true);
-    if (action === "pricing-snapshot" || (action === "resolve" && params.arguments.tableSha256)) {
-      const check = action === "pricing-snapshot" ? pinPriceEvidence : checkTablePin;
+    if (action === "pricing-snapshot" || (action === "resolve" && (params.arguments.tableSha256 || params.arguments.markdownSha256))) {
+      const check = action === "pricing-snapshot" ? pinPriceEvidence : checkPagePins;
       await check(expected, async url => {
         const preview = await client.callTool({ name: "preview_page", arguments: { url } });
         if (preview.isError) throw new Error("Page preview unavailable. No payment attempted.");
@@ -155,7 +156,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay x402-scout [--category Data] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
-  inspect|pay resolve <url> [--table-sha256 <hash-from-preview>] [--receipt <file>]
+  inspect|pay resolve <url> [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
   pay <action> <url> [url...] [--receipt <file>]
   poll <receipt-file>
 

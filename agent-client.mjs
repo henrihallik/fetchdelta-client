@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.14.0";
+export const CLIENT_VERSION = "0.15.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -84,10 +84,14 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     }
     return endpoint;
   }
-  const tablePin = action === "resolve" && urls?.[1] === "--table-sha256";
-  if (tablePin) {
-    if (urls.length !== 3 || !isHash(urls[2])) throw new Error("Provide one table SHA-256 from the free preview.");
-    endpoint.searchParams.set("tableSha256", urls[2]);
+  if (action === "resolve" && Array.isArray(urls) && urls.length > 1) {
+    for (let i = 1; i < urls.length; i += 2) {
+      const field = urls[i] === "--table-sha256" ? "tableSha256" : urls[i] === "--markdown-sha256" ? "markdownSha256" : null;
+      if (!field || endpoint.searchParams.has(field) || !isHash(urls[i + 1])) {
+        throw new Error("Resolve needs 1 URL and optional unique table or Markdown SHA-256 pins from the free preview.");
+      }
+      endpoint.searchParams.set(field, urls[i + 1]);
+    }
     urls = urls.slice(0, 1);
   }
   if (!Array.isArray(urls) || !urls.length || urls.length > product.maxUrls) {
@@ -242,9 +246,26 @@ export function verifyTables(page, expected) {
 }
 
 export async function checkTablePin(endpoint, preview) {
+  if (!endpoint.searchParams.has("tableSha256")) throw new Error("Invalid table pin or URL.");
+  return checkPagePins(endpoint, preview);
+}
+
+export function verifyMarkdown(page, expected) {
+  return isHash(expected) && page?.markdownSha256 === expected && typeof page.markdown === "string" &&
+    page.markdown.trim().length > 0 && sha256(page.markdown) === expected;
+}
+
+export async function checkPagePins(endpoint, preview) {
   const targets = endpoint.searchParams.getAll("url"), pins = endpoint.searchParams.getAll("tableSha256");
-  if (targets.length !== 1 || pins.length !== 1 || !isHash(pins[0])) throw new Error("Invalid table pin or URL.");
+  const hashes = endpoint.searchParams.getAll("markdownSha256");
+  if (targets.length !== 1 || pins.length > 1 || hashes.length > 1 || !(pins.length || hashes.length) ||
+      ![...pins, ...hashes].every(isHash)) throw new Error("Invalid page pins or URL.");
   const page = await preview(targets[0]);
+  if (hashes.length && (page?.url !== targets[0] || page.markdownSha256 !== hashes[0] ||
+      !Number.isInteger(page.fullMarkdownChars) || page.fullMarkdownChars < 1)) {
+    throw new Error("Markdown missing or changed. Preview again before paying.");
+  }
+  if (!pins.length) return;
   const info = page?.tablePreview;
   if (page?.url !== targets[0] || info?.tableSha256 !== pins[0] || info.truncated !== false ||
       !Number.isInteger(info.count) || info.count < 1 || !info.sample?.rows?.length) {
@@ -553,6 +574,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("tableSha256")) {
     receipt.previewTableSha256 = endpoint.searchParams.get("tableSha256");
   }
+  if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("markdownSha256")) {
+    receipt.previewMarkdownSha256 = endpoint.searchParams.get("markdownSha256");
+  }
   if (endpoint.pathname === "/api/pricing-snapshot") {
     receipt.previewEvidence = endpoint.searchParams.get("evidence")?.split(",") || [];
   }
@@ -563,6 +587,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   } else if (endpoint.pathname === "/api/weather" && (!verifyWeather(body, edition) ||
       (endpoint.searchParams.has("requireWindow") && !body.windowCount))) {
     deliveryError ||= "Forecast does not match the preview";
+  } else if (receipt.previewMarkdownSha256 && (body.url !== endpoint.searchParams.get("url") ||
+      !verifyMarkdown(body, receipt.previewMarkdownSha256))) {
+    deliveryError ||= "Markdown does not match the preview";
   } else if (receipt.previewTableSha256 && (body.url !== endpoint.searchParams.get("url") ||
       !verifyTables(body, receipt.previewTableSha256))) {
     deliveryError ||= "Tables do not match the preview";
@@ -604,8 +631,8 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
 }
 
 async function pinPurchase(endpoint, fetchImpl) {
-  if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("tableSha256")) {
-    await checkTablePin(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
+  if (endpoint.pathname === "/api/resolve" && (endpoint.searchParams.has("tableSha256") || endpoint.searchParams.has("markdownSha256"))) {
+    await checkPagePins(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
   }
   if (endpoint.pathname === "/api/pricing-snapshot") {
     await pinPriceEvidence(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
@@ -695,7 +722,8 @@ export async function main(argv = process.argv.slice(2)) {
   audit gpu [same options, or --receipt <gpu-prices-receipt>] (read-only)
   audit pricing-snapshot --receipt <file> (offline)
   audit tables --receipt <pinned-resolve-receipt> (offline)
-  inspect|pay resolve <url> [--table-sha256 <hash-from-preview>] [--receipt <file>]
+  audit markdown --receipt <pinned-resolve-receipt> (offline)
+  inspect|pay resolve <url> [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
@@ -716,6 +744,13 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (mode === "audit" && action === "markdown") {
+      if (args.length !== 2 || args[0] !== "--receipt") throw new Error("Use audit markdown --receipt <file>.");
+      const { body, deliveryError, previewMarkdownSha256 } = JSON.parse(await readFile(args[1], "utf8"));
+      if (deliveryError || !verifyMarkdown(body, previewMarkdownSha256)) throw new Error("Invalid Markdown evidence. Do not repurchase.");
+      console.log(JSON.stringify({ matchesSavedMarkdown: true, chars: body.markdown.length, markdownSha256: previewMarkdownSha256 }));
+      return;
+    }
     if (mode === "audit" && action === "tables") {
       if (args.length !== 2 || args[0] !== "--receipt") throw new Error("Use audit tables --receipt <file>.");
       const { body, deliveryError, previewTableSha256 } = JSON.parse(await readFile(args[1], "utf8"));
