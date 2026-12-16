@@ -74,7 +74,8 @@ export async function payMcp(client, baseUrl, action, urls, {
       urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
     }
     if (action.startsWith("x402-")) {
-      const preview = await client.callTool({ name: "preview_market", arguments: {} });
+      const service = expected.searchParams.get("service");
+      const preview = await client.callTool({ name: "preview_market", arguments: service ? { service } : {} });
       if (preview.isError) throw new Error("Market preview unavailable.");
       checkMarketPreview(expected, preview.structuredContent);
       urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
@@ -145,7 +146,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (!mode || ["--help", "-h"].includes(mode)) {
       console.log(`FetchDelta MCP client ${CLIENT_VERSION} (Node.js 22+)
   tools
-  preview <url|market>
+  preview <url>
+  preview market [--service fetchdelta]
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
@@ -153,7 +155,7 @@ export async function main(argv = process.argv.slice(2)) {
   unpack <receipt-file> <new-json-file> (offline)
   preview|inspect|pay weather --city <name> [--country GB] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--edition <hash>]
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --minTempC 10 --maxTempC 25
-  inspect|pay x402-scout [--category Data] [--edition <hash>]
+  inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
   inspect|pay resolve <url> [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
@@ -181,9 +183,12 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       result = await client.callTool({ name: "preview_gpu", arguments: callParams(baseUrl, "gpu-prices", args).arguments });
     } else if (mode === "preview" && action === "weather") {
       result = await client.callTool({ name: "preview_weather", arguments: callParams(baseUrl, action, args).arguments });
+    } else if (mode === "preview" && action === "market") {
+      if (args.length && (args.length !== 2 || args[0] !== "--service")) throw new Error("Use preview market [--service <slug>].");
+      result = await client.callTool({ name: "preview_market", arguments: callParams(baseUrl, "x402-scout", args).arguments });
     } else if (mode === "preview") {
       if (!action || args.length) throw new Error("Use preview <url>.");
-      result = await client.callTool(action === "market" ? { name: "preview_market", arguments: {} } : { name: "preview_page", arguments: { url: action } });
+      result = await client.callTool({ name: "preview_page", arguments: { url: action } });
     } else if (mode === "poll") {
       if (!action || args.length) throw new Error("Use poll <receipt-file>.");
       result = await pollMcp(client, JSON.parse(await readFile(action, "utf8")), baseUrl);

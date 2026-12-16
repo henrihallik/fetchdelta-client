@@ -1,6 +1,6 @@
 {
   "name": "fetchdelta-client",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "Budget-capped x402 client for FetchDelta GPU costs, weather, market benchmarks and public-page APIs",
   "type": "module",
   "license": "MIT",

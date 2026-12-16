@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.15.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.16.0
 npx --no-install fetchdelta --help
 ```
 
@@ -26,12 +26,12 @@ With the Vercel skills CLI, list without installing: `npx skills add https://fet
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.15.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.16.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.15.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.16.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -46,7 +46,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.15.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.16.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -286,11 +286,26 @@ Each hour is assigned by its start in the city's time zone, or UTC for stations 
 
 To track changes, check for `comparison` in the free preview. This is available when a compatible earlier measurement is at most 36 hours apart. It counts entries, exits and median increases/decreases across the full market. The full report lists exits. Each ranked row has a global rank and a `change` object when comparing windows. A null change means the service entered the qualifying set, not necessarily that it launched. Positive `rankGain` means an improvement. Other changes subtract the earlier value from the current one. These are overlapping 30-day windows, not new sales or customers since `comparison.fromAsOf`.
 
-The [free JSON sample](https://fetchdelta.com/api/x402-market/preview) includes the edition hash, measurement time, coverage, price quartiles, filters and top three rows. Use the same commands with either CLI. For a single category, `x402-scout` returns up to ten rows and one cohort's price bands. Categories are case-sensitive and listed in the preview. The default is All. The full `x402-market` includes every qualifying row and every category, so there is no need to purchase both.
+The [free JSON sample](https://fetchdelta.com/api/x402-market/preview) includes the edition hash, measurement time, coverage, price quartiles, filters and top three rows. Use the same commands with either CLI. For a single category, `x402-scout` returns up to ten rows and one cohort's price bands. Categories are case-sensitive and listed in the preview. The default is All. The full `x402-market` includes every qualifying row and every category but no individual seller activity. Do not buy both for the same ranking.
 
 With an authorized budget, use `fetchdelta pay x402-scout --category Data --edition <hash>` or `fetchdelta pay x402-market --edition <hash>`. Both buyers check availability and pin the preview edition before signing. An unavailable category or changed edition stops purchase. Store the edition with your results to skip duplicates across invocations. Reports are generated on demand and can be up to 36 hours old.
 
 Rank uses trailing 30-day USD volume outside the top three paying addresses. Wallet counts may include tests and do not establish distinct customers or revenue. The underlying data has partial facilitator coverage. Data: [x402-list.com](https://x402-list.com/api/v1/services) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), adapted with filtering, ranking and cohort statistics. Retain the report's provenance when sharing it. The data license is separate from the client license.
+
+### Does a seller see repeat payers?
+
+Use an x402-list.com slug, not an arbitrary wallet. These calls cost nothing:
+
+```sh
+npx --no-install fetchdelta preview market --service fetchdelta
+npx --no-install fetchdelta prepare x402-scout --service fetchdelta
+```
+
+In the [sample](https://fetchdelta.com/api/x402-market/preview?service=fetchdelta), check `selection.service`, dates, number of transfers and category. `observedPayTo` belongs to the seller being studied. **Never send it money.** Use only the FetchDelta quote. The preview has one 0.05 USDC scout offer, not a subscription. If needed and authorized, `fetchdelta pay x402-scout --service <slug> --edition <seller-edition> --receipt <new-file>` buys this analysis and the category benchmark in one call. Omit `--category`. MCP uses `preview_market` with `service`, then `x402_scout` with that service and edition.
+
+Compare `seller.all` with `seller.excludingKnownTests`. Repeat means at least two transfers, returning means at least two UTC dates. Both shares divide by distinct senders. `peakHour` is the busiest rolling 60 minutes by transfer count; `daily` lists active UTC dates only. The edition is SHA-256 of compact UTF-8 JSON for `[marketEdition, seller, benchmark, ranking]` in wire order, no newline. Both clients check delivery automatically. `fetchdelta audit seller --receipt <file>` repeats the saved check offline. It checks consistency, not authenticity or a complete ledger.
+
+The [ACHIVX Stablecoin Scanner](https://stablescan.achivx.com/agents/history.md) index covers finalized positive Base USDC transfers over 30 days ending at the market timestamp. Self-transfers and mints are omitted. Only one stable, unshared listed Base USDC payout is supported. A known coverage gap, incomplete pagination, insufficient transfers or unavailable peer group stops the purchase. Addresses beyond the anonymous index window may not qualify. These transfers may include unrelated activity. They are **not** verified x402 settlements, customer counts or revenue. The directory ranking uses a different, facilitator-based measurement. Do not add the two totals.
 
 ## Buy With An Authorized Wallet
 
