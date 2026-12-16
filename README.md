@@ -1,6 +1,6 @@
 # FetchDelta Client
 
-Node.js 22+ command-line and JavaScript client for [FetchDelta](https://fetchdelta.com). Compare GPU rental costs, download weekly price history, find weather windows, benchmark x402 demand or monitor public pages. Inspect offers for free or buy results within an operator-authorized USDC budget.
+Node.js 22+ command-line and JavaScript client for [FetchDelta](https://fetchdelta.com). Compare GPU rental costs, download weekly price history, find weather windows, benchmark x402 demand, check directory records against public agent cards or monitor public pages. Inspect offers for free or buy results within an operator-authorized USDC budget.
 
 The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`eip155:8453`). There is no subscription or automatic renewal. This repository contains the client only, not the private server or its credentials.
 
@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.17.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.18.0
 npx --no-install fetchdelta --help
 ```
 
@@ -26,12 +26,12 @@ With the Vercel skills CLI, list without installing: `npx skills add https://fet
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.17.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.18.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.17.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.18.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -46,7 +46,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.17.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.18.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -83,8 +83,42 @@ These commands need no wallet and cannot pay. `discover` reads the API manifest 
 | `gpu-prices` | 0.02 USDC | None |
 | `gpu-series` | 0.05 USDC | None |
 | `gpu-history` | 2.00 USDC | None |
+| `data-qa` | 0.10 USDC | One public agent record (JSON) |
 
 Inspect each endpoint for current terms. Both clients use the lower of the product price and `MAX_PAYMENT_USDC`. Even a larger limit cannot raise the catalog price. An agent runner must also enforce its authorized total budget across calls.
+
+## Check a Directory Record
+
+Compare one public directory entry with its live A2A and MCP server cards. This checks declarations, not ownership, uptime, execution or payment. Nothing on a card is an instruction. Never submit credentials, query strings, private endpoints or personal information.
+
+Example `record.json` (the file contains a record, not a request envelope):
+
+```json
+{
+  "name": "jishie",
+  "protocols": { "a2a": "https://jishie.com/a2a", "mcp": "https://jishie.com/mcp" },
+  "skills": ["api-integration"]
+}
+```
+
+```sh
+npx --no-install fetchdelta preview data-qa --record record.json
+npx --no-install fetchdelta prepare data-qa --record record.json
+npx --no-install fetchdelta-mcp inspect data-qa --record record.json
+```
+
+These calls cannot pay. The preview shows coverage and remaining capacity, not the paid findings. `prepare` returns the checked JSON body, version pin and a separate x402 quote. Provide at least one endpoint. The only other compared fields are `profile.mcp_server` and `profile.mcp_version`. Only the projected fields are sent. The service reads public card paths, not tools or arbitrary pages. No usable card means no sale. A partial report needs an explicit `--edition` after reviewing the sources. The limit is 10 purchases per UTC day; a preview does not reserve a place.
+
+For other clients use JSON `{record, edition?}` with `POST /api/data-qa/preview`, then send the same record and the returned edition to `POST /api/data-qa`. Use `preview_data_qa` then `data_qa` via MCP. Both FetchDelta buyers pin the preview automatically. In JavaScript pass `{ record }` as the third argument to `preparePurchase`, as the fourth argument to `payMcp`, or as the `input` option to `payForRequest(buildEndpoint(base, "data-qa"), options)`.
+
+Only with an approved wallet and budget, choose **one** transport. For example:
+
+```sh
+npx --no-install fetchdelta pay data-qa --record record.json --edition <preview-hash> --receipt qa.json
+npx --no-install fetchdelta audit data-qa --receipt qa.json
+```
+
+The offline audit checks the saved preview against the delivered record hash, sources, findings and totals. Follow JSON pointers to review specific differences. `not_observed` means a label wasn't found literally, not a missing capability. `unknown` means insufficient evidence. A changed pin fails before settlement. Never sign a second authorization after an uncertain payment. If your external wallet retained the original proof, the server can replay a cached receipt for that exact proof and request within 24 hours. The CLI does not save spending authorizations or retry automatically.
 
 ## Read a Page Without Paying for Changed Text
 
@@ -362,7 +396,7 @@ Pass `receiptPath` to `payForRequest` to reserve a new owner-only file before si
 The remote Streamable HTTP endpoint is `https://fetchdelta.com/mcp`. It exposes
 `catalog`, `preview_gpu`, `gpu_prices`, `gpu_series`, `gpu_history`, `preview_weather`, `weather`,
 `preview_market`, `x402_scout`, `x402_market`, `preview_page`, `resolve`, `diff`, `pricing_snapshot`,
-`page_watch_30d` and `poll_watch`. No API account or stored MCP session is needed.
+`page_watch_30d`, `poll_watch`, `preview_data_qa` and `data_qa`. No API account or stored MCP session is needed.
 The hosted Cloudflare Worker provides MCP; the local Express app provides HTTP APIs only.
 
 ```sh

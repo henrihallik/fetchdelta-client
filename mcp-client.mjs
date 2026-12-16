@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import { open, readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview, CLIENT_VERSION, createBuyer, finishPurchase, pinPriceEvidence, prices, unpackGpu } from "./agent-client.mjs";
+import {
+  buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview,
+  CLIENT_VERSION, createBuyer, finishPurchase, pinPriceEvidence, pinQa, prices, qaRequest, readQaRecord, unpackGpu,
+} from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
 
@@ -31,9 +34,11 @@ export async function connectMcp(baseUrl = "https://fetchdelta.com", fetchImpl =
 }
 
 function callParams(baseUrl, action, urls, retainAccess = false) {
-  const endpoint = buildEndpoint(baseUrl, action, urls);
+  const qa = action === "data-qa";
+  const endpoint = buildEndpoint(baseUrl, action, qa ? [] : urls);
   return {
-    name: action.replaceAll("-", "_"), arguments: action.startsWith("x402-") || action.startsWith("gpu-") || action === "weather"
+    name: action.replaceAll("-", "_"), arguments: qa ? qaRequest(urls) :
+      action.startsWith("x402-") || action.startsWith("gpu-") || action === "weather"
       ? Object.fromEntries(endpoint.searchParams) : { urls: endpoint.searchParams.getAll("url"),
         ...(endpoint.searchParams.has("tableSha256") ? { tableSha256: endpoint.searchParams.get("tableSha256") } : {}),
         ...(endpoint.searchParams.has("markdownSha256") ? { markdownSha256: endpoint.searchParams.get("markdownSha256") } : {}) },
@@ -64,7 +69,7 @@ export async function payMcp(client, baseUrl, action, urls, {
   let receiptFile;
   try {
     if (!signer && !privateKey) throw new Error("An authorized signer or privateKey is required for pay mode.");
-    const expected = buildEndpoint(baseUrl, action, urls);
+    const expected = buildEndpoint(baseUrl, action, action === "data-qa" ? [] : urls);
     let expectedComparison;
     if (action === "gpu-history" && !receiptPath) throw new Error("Dataset purchases require a private receipt file.");
     if (action.startsWith("gpu-")) {
@@ -81,6 +86,12 @@ export async function payMcp(client, baseUrl, action, urls, {
       urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
     }
     const params = callParams(baseUrl, action, urls, true);
+    let qaPin;
+    if (action === "data-qa") {
+      const preview = await client.callTool({ name: "preview_data_qa", arguments: structuredClone(params.arguments) });
+      if (preview.isError) throw new Error("Card preview unavailable. No payment attempted.");
+      qaPin = pinQa(params.arguments, preview.structuredContent);
+    }
     if (action === "pricing-snapshot" || (action === "resolve" && (params.arguments.tableSha256 || params.arguments.markdownSha256))) {
       const check = action === "pricing-snapshot" ? pinPriceEvidence : checkPagePins;
       await check(expected, async url => {
@@ -118,7 +129,7 @@ export async function payMcp(client, baseUrl, action, urls, {
       receipt.body.archive = { ...body.archive, data: result._meta?.["com.fetchdelta/gpu-archive"] };
     }
     await finishPurchase(expected, receipt, receiptFile,
-      result.isError ? "Paid MCP tool returned an error" : valid ? undefined : "Missing structured result", expectedComparison);
+      result.isError ? "Paid MCP tool returned an error" : valid ? undefined : "Missing structured result", expectedComparison, qaPin);
     return { ...receipt, body, ...(receiptPath ? { receiptFile: receiptPath } : {}) };
   } finally {
     await receiptFile?.close();
@@ -148,6 +159,7 @@ export async function main(argv = process.argv.slice(2)) {
   tools
   preview <url>
   preview market [--service fetchdelta]
+  preview|inspect|pay data-qa --record <public-record.json> [--edition <hash>] [--receipt <file> for pay]
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
@@ -179,6 +191,8 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     if (mode === "tools") {
       if (action || args.length) throw new Error("Use tools without arguments.");
       result = await client.listTools();
+    } else if (mode === "preview" && action === "data-qa") {
+      result = await client.callTool({ name: "preview_data_qa", arguments: await readQaRecord(args) });
     } else if (mode === "preview" && action === "gpu") {
       result = await client.callTool({ name: "preview_gpu", arguments: callParams(baseUrl, "gpu-prices", args).arguments });
     } else if (mode === "preview" && action === "weather") {
@@ -196,7 +210,8 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       const index = args.indexOf("--receipt");
       const receiptPath = index < 0 ? undefined : args[index + 1];
       if (index >= 0 && (!receiptPath || index !== args.length - 2)) throw new Error("Use --receipt <file> after the URLs.");
-      const urls = index < 0 ? args : args.slice(0, index);
+      const options = index < 0 ? args : args.slice(0, index);
+      const urls = action === "data-qa" ? await readQaRecord(options) : options;
       result = mode === "inspect" ? await inspectMcp(client, baseUrl, action, urls) : await payMcp(client, baseUrl, action, urls, {
         privateKey: process.env.EVM_PRIVATE_KEY, maxUsdc: process.env.MAX_PAYMENT_USDC || prices[action],
         network: process.env.PAYMENT_NETWORK || "eip155:8453", receiptPath,
