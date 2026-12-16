@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.10.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.11.0
 npx --no-install fetchdelta --help
 ```
 
@@ -26,12 +26,12 @@ With the Vercel skills CLI, list without installing: `npx skills add https://fet
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/plugin-v1.0.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.11.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref plugin-v1.0.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.11.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -43,7 +43,13 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 /plugin install fetchdelta@fetchdelta-tools
 ```
 
-Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview is one example, not the cheapest provider.
+For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
+
+```sh
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.11.0
+```
+
+Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
 
 ## Evaluate Without Paying
 
@@ -192,6 +198,14 @@ fetchdelta unpack gpu.json history.json
 The last command runs offline. Both commands involving files create new owner-only files and refuse overwrites. The receipt contains `body.archive.data` (base64 gzip). The client verifies `archive.sha256` over compressed bytes and `body.edition` over the decoded JSON. JavaScript HTTP buyers can use `receiptPath` and call `decodeGpuArchive(receipt.body)` to obtain the JSON bytes.
 
 ## Weather Windows
+
+For scheduling, [preview with a match required](https://fetchdelta.com/api/weather/preview?city=Tallinn&durationHours=3&requireWindow=1). `windowCount` is the number of contiguous qualifying runs within the next 48 full hours. Stop for free if the count is enough. With `requireWindow=1`, zero matches suppress the offer and prevent settlement (422). Omit the guard for a full forecast regardless of matches.
+
+```sh
+npx --no-install fetchdelta preview weather --city Tallinn --durationHours 3 --requireWindow 1
+```
+
+Both clients pin the preview automatically before paying. Supply `--edition` to require an earlier preview. A change to the forecast, limits or hour boundary stops the purchase (409). The edition is the SHA-256 of the UTF-8 bytes of `JSON.stringify` on the paid result without `edition`, in wire order without a newline. Verify against the original preview with `verifyWeather(body, preview.edition)`. The digest checks consistency, not forecast accuracy.
 
 The city index also accepts selected local spellings. Compare [Seoul in Korean](https://fetchdelta.com/api/weather/preview?city=%EC%84%9C%EC%9A%B8&country=KR) and [Seoul in English](https://fetchdelta.com/api/weather/preview?city=Seoul&country=KR) for free. Use ordinary Unicode text in the CLI or MCP and encode query parameters once in HTTP. Check the returned city, country and time zone, especially with alternate spellings. Try the English name or coordinates if no match is available.
 

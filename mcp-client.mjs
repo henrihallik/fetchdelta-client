@@ -87,7 +87,8 @@ export async function payMcp(client, baseUrl, action, urls, {
     if (action === "weather") {
       const preview = await client.callTool({ name: "preview_weather", arguments: params.arguments });
       if (preview.isError) throw new Error(preview.structuredContent?.error || "Weather preview unavailable.");
-      checkWeatherPreview(preview.structuredContent);
+      checkWeatherPreview(preview.structuredContent, expected);
+      params.arguments.edition = expected.searchParams.get("edition");
     }
     if (action === "page-watch-30d" && !receiptPath) throw new Error("Watch purchases require a private receipt file.");
     // Reserve durable, exclusive storage before allowing the wallet to sign.
@@ -148,7 +149,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
-  preview|inspect|pay weather --city <name> [--country GB] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15]
+  preview|inspect|pay weather --city <name> [--country GB] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--edition <hash>]
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --minTempC 10 --maxTempC 25
   inspect|pay x402-scout [--category Data] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
