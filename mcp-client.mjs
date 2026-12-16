@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { open, readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkTablePin, checkWeatherPreview, CLIENT_VERSION, finishPurchase, paymentPolicy, pinPriceEvidence, prices, unpackGpu } from "./agent-client.mjs";
+import { buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkTablePin, checkWeatherPreview, CLIENT_VERSION, createBuyer, finishPurchase, pinPriceEvidence, prices, unpackGpu } from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
 
@@ -54,11 +54,11 @@ async function quoteMcp(client, params) {
 }
 
 export async function payMcp(client, baseUrl, action, urls, {
-  privateKey, maxUsdc = prices[action], network = "eip155:8453", receiptPath,
+  signer, privateKey, maxUsdc = prices[action], network, receiptPath,
 } = {}) {
   let receiptFile;
   try {
-    if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
+    if (!signer && !privateKey) throw new Error("An authorized signer or privateKey is required for pay mode.");
     const expected = buildEndpoint(baseUrl, action, urls);
     let expectedComparison;
     if (action === "gpu-history" && !receiptPath) throw new Error("Dataset purchases require a private receipt file.");
@@ -91,15 +91,11 @@ export async function payMcp(client, baseUrl, action, urls, {
       params.arguments.edition = expected.searchParams.get("edition");
     }
     if (action === "page-watch-30d" && !receiptPath) throw new Error("Watch purchases require a private receipt file.");
+    const wallet = await createBuyer(expected, { signer, privateKey, maxUsdc, network });
     // Reserve durable, exclusive storage before allowing the wallet to sign.
     if (receiptPath) receiptFile = await open(receiptPath, "wx", 0o600);
     const quote = await quoteMcp(client, structuredClone(params));
     checkPaymentResource(expected, quote.paymentRequired);
-    const [{ x402Client }, { ExactEvmScheme }, { privateKeyToAccount }] = await Promise.all([
-      import("@x402/core/client"), import("@x402/evm/exact/client"), import("viem/accounts"),
-    ]);
-    const wallet = new x402Client().register(network, new ExactEvmScheme(privateKeyToAccount(privateKey)))
-      .registerPolicy(paymentPolicy(maxUsdc, network));
     const payload = await wallet.createPaymentPayload(quote.paymentRequired);
     params._meta["x402/payment"] = payload;
     // Exactly one signed attempt. A lost response must not trigger a new purchase.

@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.11.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.12.0
 npx --no-install fetchdelta --help
 ```
 
@@ -26,12 +26,12 @@ With the Vercel skills CLI, list without installing: `npx skills add https://fet
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.11.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.12.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.11.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.12.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -46,7 +46,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.11.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.12.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -82,7 +82,7 @@ These commands need no wallet and cannot pay. `discover` reads the API manifest 
 | `gpu-prices` | 0.02 USDC | None |
 | `gpu-history` | 2.00 USDC | None |
 
-Inspect each endpoint for current terms. The client rejects a higher price unless an operator explicitly authorizes a higher `MAX_PAYMENT_USDC`. The limit is per invocation, not a cumulative wallet budget; an agent runner must also enforce its authorized total budget.
+Inspect each endpoint for current terms. Both clients use the lower of the product price and `MAX_PAYMENT_USDC`. Even a larger limit cannot raise the catalog price. An agent runner must also enforce its authorized total budget across calls.
 
 ## Extract HTML Tables
 
@@ -123,13 +123,16 @@ curl -fsS 'https://fetchdelta.com/api/weather/preview?city=Tallinn&country=EE&du
 curl -sSI 'https://fetchdelta.com/api/weather?city=Tallinn&country=EE&durationHours=3'
 ```
 
-For an existing, authorized [AgentCash CLI](https://agentcash.dev/docs/cli/fetch) installation, `agentcash discover https://fetchdelta.com` and `agentcash check https://fetchdelta.com/api/weather` inspect the contract. **The following command can spend real USDC.** Only after confirming the preview, exact request and spending authorization, use a per-request cap no higher than the approved amount. A per-call flag can override the wallet default.
+Use `prepare` with the same arguments as `inspect` for a **read-only wallet handoff**. No SDK, key or wallet is needed. It checks the unpaid quote and applies the same preview checks as the HTTP buyer. Use only public inputs: the returned URL includes your query.
 
 ```sh
-agentcash fetch 'https://fetchdelta.com/api/weather?city=Tallinn&country=EE&durationHours=3' --payment-protocol x402 --payment-network base --max-amount 0.005
+npx --no-install fetchdelta prepare weather --city Tallinn --country EE --durationHours 3
+npx --no-install fetchdelta prepare gpu-prices --model h100-sxm --gpus 8 --placement single_node
 ```
 
-The discovery parser was checked against the public contract, not a funded AgentCash transaction. For watch tokens and GPU archives use the receipt-preserving FetchDelta clients below.
+The result includes the exact GET `url`, `network`, `asset`, `payTo`, `amount` (USDC **atomic** units) and `usdc` (decimal USDC). Weather, GPU and market URLs include the edition, pricing URLs include evidence hashes. The preview does not guarantee delivery. This is not a payment authorization. A separate wallet must recheck the new challenge, recipient, network, token, exact URL, amount and budget before signing, reject redirects and never retry an uncertain payment. Use the receipt-preserving clients below for watch tokens and GPU archives.
+
+An existing [AgentCash CLI](https://agentcash.dev/docs/cli/fetch) installation can inspect the contract using `agentcash discover https://fetchdelta.com` and `agentcash check https://fetchdelta.com/api/weather`. The discovery parser was checked against the public contract, not a funded AgentCash transaction. A per-call flag can override a wallet's default spending limit.
 
 ## Free A2A Requests
 
@@ -234,7 +237,7 @@ Rank uses trailing 30-day USD volume outside the top three paying addresses. Wal
 
 ## Buy With An Authorized Wallet
 
-`EVM_PRIVATE_KEY` must already be securely supplied by the wallet's operator. Never search for keys, use an unrelated wallet, paste keys into chat, or commit them. Signing is local; the private key is not sent to the API. The client does not load `.env` files, create wallets, request faucet funds, or add gas funds.
+Prefer an existing operator-authorized signer (JavaScript below). No key export is needed. Use CLI `pay` only if the wallet's operator has already securely supplied `EVM_PRIVATE_KEY`. Never search for keys, use an unrelated wallet, paste keys into chat, or commit them. The client does not load `.env` files, create wallets, request faucet funds, or add gas funds.
 
 ```sh
 npx --no-install fetchdelta pay resolve https://example.com
@@ -249,20 +252,22 @@ An interrupted response or uncertain settlement is not permission to retry a pur
 ## JavaScript
 
 ```js
-import { buildEndpoint, discoverServices, inspectPayment, payForRequest, pollWatch, previewPage } from 'fetchdelta-client';
+import { preparePurchase, payForRequest } from 'fetchdelta-client';
 
 const api = 'https://fetchdelta.com';
-const catalog = await discoverServices(api);
-const preview = await previewPage(api, 'https://example.com');
-const endpoint = buildEndpoint(api, 'resolve', ['https://example.com']);
-const quote = await inspectPayment(endpoint);
+const quote = await preparePurchase(api, 'weather', ['--city', 'Tallinn']);
 
-// Only after the operator has authorized this wallet and purchase:
-const receipt = await payForRequest(endpoint, {
-  privateKey: process.env.EVM_PRIVATE_KEY,
-  maxUsdc: '0.002',
-});
+// Invoke only after the operator authorizes this purchase and wallet.
+async function buyForecast(walletClient, account) {
+  const signer = {
+    address: account.address,
+    signTypedData: data => walletClient.signTypedData({ ...data, account }),
+  };
+  return payForRequest(new URL(quote.url), { signer, maxUsdc: '0.005' });
+}
 ```
+
+The [viem wallet](https://viem.sh/docs/actions/wallet/signTypedData) and its selected Base account above come from the caller. A compatible externally owned account with `address` and `signTypedData(data)` can also be used directly. Only one EIP-3009 USDC transfer is requested, valid for at most five minutes from creation. No approvals, wallet login or raw transactions. A compatible wallet can decline. Never pass both `signer` and `privateKey`.
 
 Pass `receiptPath` to `payForRequest` to reserve a new owner-only file before signing. Without this option, JavaScript HTTP buyers must securely persist the returned receipt themselves. The CLI requires receipt storage for watch and GPU history purchases.
 
@@ -296,7 +301,7 @@ payments at the product price, and makes one signed attempt without purchase ret
 
 For JavaScript, import `connectMcp`, `inspectMcp`, `payMcp`, and `pollMcp` from
 `fetchdelta-client/mcp`. `payMcp(client, api, action, urls, options)` accepts
-`privateKey`, `maxUsdc`, `network` and `receiptPath`. A watch requires `receiptPath`;
+`signer` or `privateKey`, `maxUsdc`, `network` and `receiptPath`. A watch requires `receiptPath`;
 the function reserves a new owner-only file before signing and never returns its
 private token in the public result. Close the MCP client in a `finally` block.
 

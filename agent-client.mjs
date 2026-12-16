@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.11.0";
+export const CLIENT_VERSION = "0.12.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -451,10 +451,10 @@ export function paymentPolicy(maxUsdc, network = "eip155:8453") {
   if (!match || !Object.hasOwn(USDC, network)) throw new Error("Invalid payment limit or unsupported payment network.");
   const maximum = BigInt(match[1]) * 1000000n + BigInt((match[2] || "").padEnd(6, "0"));
   return (version, offers) => offers.filter((offer) => {
-    if (version !== 2 || offer.network !== network || offer.scheme !== "exact" || typeof offer.asset !== "string" || offer.asset.toLowerCase() !== USDC[network]) return false;
+    if (version !== 2 || offer?.network !== network || offer.scheme !== "exact" || typeof offer.asset !== "string" || offer.asset.toLowerCase() !== USDC[network]) return false;
     if (typeof offer.payTo !== "string" || !/^0x[0-9a-f]{40}$/i.test(offer.payTo)) return false;
     if (network === "eip155:8453" && offer.payTo.toLowerCase() !== BASE_RECEIVER) return false;
-    if (typeof offer.amount !== "string" || !/^\d+$/.test(offer.amount)) return false;
+    if (typeof offer.amount !== "string" || !/^[1-9]\d{0,77}$/.test(offer.amount)) return false;
     return BigInt(offer.amount) > 0n && BigInt(offer.amount) <= maximum;
   });
 }
@@ -464,6 +464,54 @@ export function checkPaymentResource(expected, paymentRequired) {
   if (resource !== expected.href && resource !== new URL(expected.pathname, expected.origin).href) {
     throw new Error("Payment resource does not match the requested API operation.");
   }
+}
+
+function purchasePolicy(endpoint, maxUsdc, network) {
+  const product = Object.values(PRODUCTS).find(p => p.path === endpoint.pathname);
+  if (!product) throw new Error("Unknown paid operation.");
+  const budget = paymentPolicy(maxUsdc, network);
+  const ceiling = paymentPolicy(product.price, network);
+  return (version, offers) => ceiling(version, budget(version, offers));
+}
+
+function checkAuthorization(endpoint, paymentRequired, offer) {
+  checkPaymentResource(endpoint, paymentRequired);
+  const { extra, maxTimeoutSeconds } = offer;
+  if (extra?.name !== (offer.network === "eip155:8453" ? "USD Coin" : "USDC") ||
+      extra.version !== "2" || (extra.assetTransferMethod ?? "eip3009") !== "eip3009" ||
+      !Number.isInteger(maxTimeoutSeconds) || maxTimeoutSeconds < 1 || maxTimeoutSeconds > 300) {
+    throw new Error("Expected a short-lived USDC transfer authorization.");
+  }
+}
+
+// Pass only the typed-data capability to the SDK, never a wallet's transaction methods.
+export async function createBuyer(endpoint, { signer, privateKey, maxUsdc, network = "eip155:8453" }) {
+  if (signer != null && privateKey != null) throw new Error("Supply either signer or privateKey, not both.");
+  const policy = purchasePolicy(endpoint, maxUsdc, network);
+  if (privateKey) {
+    const { privateKeyToAccount } = await import("viem/accounts");
+    signer = privateKeyToAccount(privateKey);
+  }
+  const address = signer?.address;
+  if (typeof address !== "string" || !/^0x[0-9a-f]{40}$/i.test(address) || /^0x0+$/i.test(address) ||
+      typeof signer.signTypedData !== "function") {
+    throw new Error("An authorized signer with address and signTypedData or a privateKey is required.");
+  }
+  const [{ x402Client }, { ExactEvmScheme }] = await Promise.all([
+    import("@x402/fetch"), import("@x402/evm/exact/client"),
+  ]);
+  let signed = false;
+  const scheme = new ExactEvmScheme({
+    address,
+    signTypedData(data) {
+      if (signed || data.primaryType !== "TransferWithAuthorization") throw new Error("Unexpected payment signature request.");
+      signed = true;
+      return signer.signTypedData(data);
+    },
+  });
+  return new x402Client().register(network, scheme).registerPolicy(policy)
+    .onBeforePaymentCreation(({ paymentRequired, selectedRequirements }) =>
+      checkAuthorization(endpoint, paymentRequired, selectedRequirements));
 }
 
 // A successful settlement and a usable result are separate facts. Preserve
@@ -522,10 +570,7 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   return receipt;
 }
 
-export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "eip155:8453", fetchImpl = fetch, receiptPath }) {
-  if (!privateKey) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
-  endpoint = validateBaseUrl(endpoint);
-  if (!Object.values(PRODUCTS).some(p => p.path === endpoint.pathname)) throw new Error("Unknown paid operation.");
+async function pinPurchase(endpoint, fetchImpl) {
   if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("tableSha256")) {
     await checkTablePin(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
   }
@@ -538,12 +583,40 @@ export async function payForRequest(endpoint, { privateKey, maxUsdc, network = "
   if (["/api/x402-scout", "/api/x402-market"].includes(endpoint.pathname)) {
     checkMarketPreview(endpoint, await previewMarket(endpoint.origin, fetchImpl));
   }
-  const [{ ExactEvmScheme }, { x402Client, wrapFetchWithPayment }, { privateKeyToAccount }] = await Promise.all([
-    import("@x402/evm/exact/client"), import("@x402/fetch"), import("viem/accounts"),
-  ]);
-  const wallet = new x402Client().register(network, new ExactEvmScheme(privateKeyToAccount(privateKey)))
-    .registerPolicy(paymentPolicy(maxUsdc, network))
-    .onBeforePaymentCreation(({ paymentRequired }) => checkPaymentResource(endpoint, paymentRequired));
+  return expectedComparison;
+}
+
+// Unpaid handoff for an agent that already has an x402 wallet. Build the
+// destination locally; a server-supplied link must never redirect a payment.
+export async function preparePurchase(baseUrl, action, args = [], {
+  maxUsdc = prices[action], network = "eip155:8453", fetchImpl = fetch,
+} = {}) {
+  const endpoint = buildEndpoint(baseUrl, action, args);
+  const policy = purchasePolicy(endpoint, maxUsdc, network);
+  const comparisonSha256 = await pinPurchase(endpoint, fetchImpl);
+  const { status, paymentRequired } = await inspectPayment(endpoint, fetchImpl);
+  if (status !== 402 || !Array.isArray(paymentRequired?.accepts) || paymentRequired.accepts.length !== 1) {
+    throw new Error("Expected one unpaid FetchDelta quote.");
+  }
+  const [offer] = policy(paymentRequired.x402Version, paymentRequired.accepts);
+  if (!offer) throw new Error("Offer does not match the authorized budget or catalog terms.");
+  checkAuthorization(endpoint, paymentRequired, offer);
+  const { asset, amount, payTo, scheme, maxTimeoutSeconds } = offer;
+  return {
+    action, method: "GET", url: endpoint.href, paid: false, x402Version: 2,
+    scheme, network, asset, payTo, amount, usdc: String(Number(amount) / 1e6), maxTimeoutSeconds,
+    ...(comparisonSha256 ? { comparisonSha256 } : {}),
+    requiresPrivateReceipt: action === "page-watch-30d" || action === "gpu-history",
+  };
+}
+
+export async function payForRequest(endpoint, { signer, privateKey, maxUsdc, network, fetchImpl = fetch, receiptPath } = {}) {
+  if (!signer && !privateKey) throw new Error("An authorized signer or privateKey is required for pay mode.");
+  endpoint = validateBaseUrl(endpoint);
+  if (!Object.values(PRODUCTS).some(p => p.path === endpoint.pathname)) throw new Error("Unknown paid operation.");
+  const expectedComparison = await pinPurchase(endpoint, fetchImpl);
+  const wallet = await createBuyer(endpoint, { signer, privateKey, maxUsdc, network });
+  const { wrapFetchWithPayment } = await import("@x402/fetch");
   const paidFetch = wrapFetchWithPayment(fetchImpl, wallet);
   const file = receiptPath ? await open(receiptPath, "wx", 0o600) : null;
   try {
@@ -598,6 +671,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay x402-scout [--category Data] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
+  prepare <action> [same arguments as inspect] (unpaid, checked URL and amount)
   pay <action> <url> [url...] [--receipt <file>]
   poll <receipt-file>
 
@@ -671,7 +745,13 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       console.log(JSON.stringify(await pollWatch(receipt, baseUrl), null, 2));
       return;
     }
-    if (!["inspect", "pay"].includes(mode)) throw new Error("Use discover, preview, inspect, pay, or poll.");
+    if (mode === "prepare") {
+      console.log(JSON.stringify(await preparePurchase(baseUrl, action, args, {
+        maxUsdc: process.env.MAX_PAYMENT_USDC || prices[action], network: process.env.PAYMENT_NETWORK || "eip155:8453",
+      }), null, 2));
+      return;
+    }
+    if (!["inspect", "pay"].includes(mode)) throw new Error("Use discover, preview, inspect, prepare, pay, or poll.");
     const receiptIndex = args.indexOf("--receipt");
     const receiptPath = receiptIndex < 0 ? null : args[receiptIndex + 1];
     if (receiptIndex >= 0 && (!receiptPath || receiptIndex !== args.length - 2)) throw new Error("Use --receipt <file> after the URLs.");
