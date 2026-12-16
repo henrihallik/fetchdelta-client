@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.16.0";
+export const CLIENT_VERSION = "0.17.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -286,6 +286,11 @@ export async function checkPagePins(endpoint, preview) {
 export async function pinPriceEvidence(endpoint, preview) {
   const targets = [...new Set(endpoint.searchParams.getAll("url"))];
   if (!targets.length || targets.length > 5) throw new Error("Expected one to five public pricing pages.");
+  const existing = endpoint.searchParams.getAll("evidence");
+  const requested = existing[0]?.split(",");
+  if (existing.length && (existing.length > 1 || requested.length !== targets.length || !requested.every(isHash))) {
+    throw new Error("Invalid price evidence pins.");
+  }
   const hashes = [];
   for (const target of targets) {
     const page = await preview(target);
@@ -295,19 +300,46 @@ export async function pinPriceEvidence(endpoint, preview) {
         !validPriceRow(info.sample)) {
       throw new Error("No usable pricing evidence for one or more pages. Check each free preview before paying.");
     }
+    const available = [info.evidenceSha256];
     if (page.tablePreview?.count && !page.tablePreview.truncated) {
       if (!isHash(page.tablePreview.tableSha256) ||
           info.combinedSha256 !== sha256(JSON.stringify([info.evidenceSha256, page.tablePreview.tableSha256]))) {
         throw new Error("Invalid price and table checksum. Preview again before paying.");
       }
-      hashes.push(info.combinedSha256);
-    } else hashes.push(info.evidenceSha256);
-  }
-  const existing = endpoint.searchParams.getAll("evidence");
-  if (existing.length && (existing.length > 1 || existing[0] !== hashes.join(","))) {
-    throw new Error("Price evidence changed. Preview again before paying.");
+      available.push(info.combinedSha256);
+      if (info.indexedSha256 != null) {
+        if (!isHash(info.indexedSha256) || info.tableMentionsTruncated !== false ||
+            !Number.isInteger(info.tableMentions) || info.tableMentions < 1 || info.tableMentions > 512) {
+          throw new Error("Invalid table price index. Preview again before paying.");
+        }
+        available.push(info.indexedSha256);
+      }
+    }
+    const pin = requested?.[hashes.length] ?? available.at(-1);
+    if (!available.includes(pin)) throw new Error("Price evidence changed. Preview again before paying.");
+    hashes.push(pin);
   }
   endpoint.searchParams.set("evidence", hashes.join(","));
+}
+
+function verifyTablePrices(page) {
+  const rows = page.tablePrices;
+  if (!isHash(page.indexedSha256) || !Array.isArray(rows) || !rows.length || rows.length > 512 ||
+      page.tablePricesTruncated !== false || page.indexedSha256 !== sha256(JSON.stringify([page.combinedSha256, rows]))) return false;
+  let previous;
+  return rows.every(tuple => {
+    if (!Array.isArray(tuple) || tuple.length !== 5 || !tuple.slice(0, 4).every(n => Number.isSafeInteger(n) && n >= 0)) return false;
+    const [t, r, c, offset, price] = tuple;
+    const cell = page.tables[t]?.rows[r]?.[c];
+    if (typeof cell !== "string" || typeof price !== "string" || !price.length || price.length > 64 ||
+        offset >= cell.length || !cell.startsWith(price, offset)) return false;
+    if (previous) {
+      const [pt, pr, pc, start, last] = previous;
+      if (t < pt || t === pt && (r < pr || r === pr && (c < pc || c === pc && offset < start + last.length))) return false;
+    }
+    previous = tuple;
+    return true;
+  });
 }
 
 export function verifyPriceEvidence(body, hashes, targets) {
@@ -327,9 +359,42 @@ export function verifyPriceEvidence(body, hashes, targets) {
     const tuples = rows.map(r => [r.price, r.index, r.start, r.contextSha256]);
     if (page.evidenceSha256 !== sha256(JSON.stringify(tuples))) return false;
     if (hashes[i] === page.evidenceSha256) return true;
-    return hashes[i] === page.combinedSha256 && verifyTables(page, page.tableSha256) &&
-      hashes[i] === sha256(JSON.stringify([page.evidenceSha256, page.tableSha256]));
+    if (!verifyTables(page, page.tableSha256) ||
+        page.combinedSha256 !== sha256(JSON.stringify([page.evidenceSha256, page.tableSha256]))) return false;
+    if (hashes[i] === page.combinedSha256) return true;
+    return hashes[i] === page.indexedSha256 && verifyTablePrices(page);
   });
+}
+
+// Keep units, labels and billing terms as written. A price in a formula,
+// heading or example isn't necessarily a plan a buyer can purchase.
+export function comparePricing({ body, previewEvidence, previewUrls, deliveryError }) {
+  if (deliveryError || !verifyPriceEvidence(body, previewEvidence, previewUrls)) {
+    throw new Error("Missing or invalid pricing evidence. Do not repurchase.");
+  }
+  const pages = body.sources.map((page, i) => {
+    const { url, fetchedAt } = page.source;
+    if (!isHash(page.indexedSha256) || page.indexedSha256 !== previewEvidence[i]) {
+      return { url, fetchedAt, indexed: false, contexts: page.priceEvidence };
+    }
+    const tables = [];
+    for (const [t, r, c, offset, price] of page.tablePrices) {
+      const table = page.tables[t];
+      if (tables.at(-1)?.index !== t) {
+        tables.push({ index: t, caption: table.caption, headers: table.rows.slice(0, table.headerRows), rows: [] });
+      }
+      const rows = tables.at(-1).rows;
+      if (rows.at(-1)?.index !== r) rows.push({ index: r, cells: table.rows[r], mentions: [] });
+      rows.at(-1).mentions.push({ column: c, offset, price });
+    }
+    const literals = new Set(page.tablePrices.map(row => row[4]));
+    const contexts = page.priceEvidence.filter(row => !literals.has(row.price));
+    return { url, fetchedAt, indexed: true, tables, contexts };
+  });
+  return {
+    pages,
+    scope: "Indexed: price-bearing rows in expanded tables, including repeated cells. Contexts: first Markdown mention per literal not in the index. Untrusted text, not verified or normalized offers.",
+  };
 }
 
 export function verifyGpuComparison(body, expected) {
@@ -612,6 +677,7 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   }
   if (endpoint.pathname === "/api/pricing-snapshot") {
     receipt.previewEvidence = endpoint.searchParams.get("evidence")?.split(",") || [];
+    receipt.previewUrls = [...new Set(endpoint.searchParams.getAll("url"))];
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     deliveryError ||= "Missing structured result";
@@ -629,7 +695,7 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
       !verifyTables(body, receipt.previewTableSha256))) {
     deliveryError ||= "Tables do not match the preview";
   } else if (endpoint.pathname === "/api/pricing-snapshot" &&
-      !verifyPriceEvidence(body, receipt.previewEvidence, [...new Set(endpoint.searchParams.getAll("url"))])) {
+      !verifyPriceEvidence(body, receipt.previewEvidence, receipt.previewUrls)) {
     deliveryError ||= "Pricing evidence does not match the preview";
   } else if (endpoint.pathname === "/api/gpu-history") {
     try { decodeGpuArchive(body, edition); } catch { deliveryError ||= "GPU archive verification failed"; }
@@ -758,6 +824,7 @@ export async function main(argv = process.argv.slice(2)) {
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
   audit gpu [same options, or --receipt <gpu-prices-receipt>] (read-only)
   audit pricing-snapshot --receipt <file> (offline)
+  compare pricing-snapshot --receipt <file> (offline)
   audit tables --receipt <pinned-resolve-receipt> (offline)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
   inspect|pay resolve <url> [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
@@ -804,15 +871,21 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       console.log(JSON.stringify({ matchesSavedTables: true, tables: body.tables.length, tableSha256: previewTableSha256 }));
       return;
     }
-    if (mode === "audit" && action === "pricing-snapshot") {
-      if (args.length !== 2 || args[0] !== "--receipt") throw new Error("Use audit pricing-snapshot --receipt <file>.");
-      const { body, deliveryError, previewEvidence } = JSON.parse(await readFile(args[1], "utf8"));
-      if (deliveryError || !verifyPriceEvidence(body, previewEvidence)) {
+    if ((mode === "audit" || mode === "compare") && action === "pricing-snapshot") {
+      if (args.length !== 2 || args[0] !== "--receipt") throw new Error("Use " + mode + " pricing-snapshot --receipt <file>.");
+      const receipt = JSON.parse(await readFile(args[1], "utf8"));
+      if (mode === "compare") {
+        console.log(JSON.stringify(comparePricing(receipt)));
+        return;
+      }
+      const { body, deliveryError, previewEvidence, previewUrls } = receipt;
+      if (deliveryError || !verifyPriceEvidence(body, previewEvidence, previewUrls)) {
         throw new Error("Missing or invalid pricing evidence. Do not repurchase.");
       }
       console.log(JSON.stringify({ matchesSavedEvidence: true, pages: body.sources.map((row, i) => ({
         fetchedAt: row.source.fetchedAt, prices: row.priceEvidence.length, evidenceSha256: row.evidenceSha256,
-        tablesChecked: row.combinedSha256 === previewEvidence[i],
+        tablesChecked: row.combinedSha256 === previewEvidence[i] || row.indexedSha256 === previewEvidence[i],
+        tableMentionsChecked: row.indexedSha256 === previewEvidence[i] ? row.tablePrices.length : null,
         fullMarkdownChecked: !row.markdownTruncated,
       })) }, null, 2));
       return;

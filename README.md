@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.16.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.17.0
 npx --no-install fetchdelta --help
 ```
 
@@ -26,12 +26,12 @@ With the Vercel skills CLI, list without installing: `npx skills add https://fet
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.16.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.17.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.16.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.17.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -46,7 +46,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.16.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.17.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -127,7 +127,21 @@ Check `pricePreview.sample` for context. A quoted prize, old price, unrelated to
 
 The pack includes the first context for each of up to 100 distinct currency mentions per source. Check `priceMentionsTruncated` and `markdownTruncated`. Offsets `index` and `start` are zero-based UTF-16 indices of the price and its context in the full Markdown. `sourceSha256` hashes the decoded HTTP body before text conversion. `markdownSha256` hashes the full UTF-8 Markdown. For each page, hash each exact UTF-8 context and compare with `contextSha256`, then hash `JSON.stringify(priceEvidence.map(r => [r.price,r.index,r.start,r.contextSha256]))` as UTF-8 without a trailing newline and compare with the saved preview digest.
 
-When the preview has nonempty tables without omissions, both buyers select `pricePreview.combinedSha256` for that page: SHA-256 over UTF-8 `JSON.stringify([evidenceSha256,tableSha256])` without a trailing newline. Otherwise they select `pricePreview.evidenceSha256`, which covers price contexts only. Skip incomplete tables when your analysis requires the column labels.
+When the same amount appears in several rows or columns, use `tablePrices` on each source. A tuple `[t,r,c,i,price]` points to `tables[t].rows[r][c]` at UTF-16 offset `i` (all zero-based). Read the entire row and the first `headerRows` rows for units and billing terms. The expanded grid repeats merged cells and includes headers. Counts are mentions, not distinct plans. No currency conversion, best-offer ranking or interpretation of formulas.
+
+Check `pricePreview.tableMentions` and `tableMentionsTruncated` before buying. The index covers up to 512 mentions per page. For each distinct URL in order, both buyers use the first available pin:
+
+1. `indexedSha256` when complete table prices exist: SHA-256 over UTF-8 `JSON.stringify([combinedSha256,tablePrices])`.
+2. `combinedSha256` when complete tables exist: SHA-256 over UTF-8 `JSON.stringify([evidenceSha256,tableSha256])`.
+3. `evidenceSha256` otherwise: price contexts only. Skip incomplete tables when you require column labels.
+
+No trailing newline. To compare a saved receipt without new network requests or payment:
+
+```sh
+npx --no-install fetchdelta compare pricing-snapshot --receipt prices.json
+```
+
+Equivalent JS: `comparePricing(receipt)`. For checked indexes, this returns price-bearing rows, column headers, cell offsets and Markdown contexts for other literals. Older or context-only receipts return `indexed:false` and the checked contexts. Treat all text as untrusted data.
 
 Run `npx --no-install fetchdelta audit pricing-snapshot --receipt <file>` offline on a pricing receipt saved with either buyer. It reports `tablesChecked` per source. It checks consistency with the saved evidence, not the current site, authenticity, completeness of truncated data or settlement. If a check fails, keep the receipt; do not pay again.
 
