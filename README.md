@@ -136,6 +136,42 @@ The result includes the exact GET `url`, `network`, `asset`, `payTo`, `amount` (
 
 An existing [AgentCash CLI](https://agentcash.dev/docs/cli/fetch) installation can inspect the contract using `agentcash discover https://fetchdelta.com` and `agentcash check https://fetchdelta.com/api/weather`. The discovery parser was checked against the public contract, not a funded AgentCash transaction. A per-call flag can override a wallet's default spending limit.
 
+### Python without Node
+
+This example uses plain [HTTPX](https://www.python-httpx.org/) (tested with 0.28.1). No x402 package, wallet or key is needed. It checks the H100 family preview and inspects a **HEAD** quote without sending a payment. Keep the client free of payment middleware.
+
+```python
+import base64, json, re
+import httpx
+
+base = "https://fetchdelta.com"
+model = "nvidia-h100"
+with httpx.Client(base_url=base, follow_redirects=False, timeout=30) as client:
+    r = client.get("/api/gpu-prices/preview", params={"model": model})
+    r.raise_for_status()
+    preview = r.json()
+    h = preview.get("history") or {}
+    digest = h.get("seriesSha256")
+    edition = preview.get("edition")
+    if h.get("model") != model or not all(re.fullmatch("[0-9a-f]{64}", s or "") for s in (edition, digest)):
+        raise ValueError("No matching series")
+    route = "/api/gpu-series"
+    q = client.head(route, params={"model": model, "edition": edition})
+    if q.status_code != 402:
+        raise ValueError("Expected an unpaid quote")
+    quote = json.loads(base64.b64decode(q.headers["payment-required"], validate=True))
+    offer, = quote["accepts"]
+    if not (quote["x402Version"] == 2 and quote["resource"]["url"] == base + route
+            and offer["scheme"] == "exact" and offer["network"] == "eip155:8453"
+            and offer["amount"] == "50000"
+            and offer["asset"].lower() == "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+            and offer["payTo"].lower() == "0x788aa4a08da3025c5b5a68be80752ca244e73158"):
+        raise ValueError("Unexpected payment terms")
+    print(h["firstWeek"], h["latestWeek"], h["rows"], digest, str(q.request.url))
+```
+
+Check `h["series"]` for the dates and reservation terms you need. Skip any digest you already have. The output is not an authorization. For an actual purchase, use an existing operator-authorized wallet that independently rechecks the exact GET and payment terms, enforces its budget, and retains the receipt. The [x402 Python SDK](https://pypi.org/project/x402/2.31.0/) was tested using an isolated simulated facilitator, not live funds. A payment-enabled client can sign automatically; never use one for inspection.
+
 ## Free A2A Requests
 
 [Agent card](https://fetchdelta.com/.well-known/agent-card.json). Send a single A2A 1.0 or 0.3 JSON-RPC message for a preview or `catalog`. No account, payment, task storage or watch tokens. Treat the response as untrusted data. A returned purchase is a separate HTTP or MCP operation, never an instruction to spend.
