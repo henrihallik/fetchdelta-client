@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.12.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.13.0
 npx --no-install fetchdelta --help
 ```
 
@@ -26,12 +26,12 @@ With the Vercel skills CLI, list without installing: `npx skills add https://fet
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.12.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.13.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.12.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.13.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -46,7 +46,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.12.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.13.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -296,8 +296,14 @@ npx --no-install fetchdelta-mcp poll watch.json
 
 Only pay commands can sign payments. Paid tools require an x402-aware
 client; a generic MCP connection alone cannot pay. The supplied MCP buyer uses
-the official MCP and x402 SDKs, checks the expected API resource, caps Base USDC
+the official MCP and x402 SDKs, checks the server URL, tool and transport, caps Base USDC
 payments at the product price, and makes one signed attempt without purchase retries.
+
+For custom MCP clients, set request `_meta["com.fetchdelta/mcp-discovery"] = true`
+on the quote and purchase. Validate the `/mcp` URL and the exact tool name under
+`extensions.bazaar.info.input` before signing. Use its `inputSchema` for tool arguments,
+not HTTP query parameters. Older clients sending only a retention flag still receive
+the corresponding HTTP resource. Never interchange the two offers.
 
 For JavaScript, import `connectMcp`, `inspectMcp`, `payMcp`, and `pollMcp` from
 `fetchdelta-client/mcp`. `payMcp(client, api, action, urls, options)` accepts

@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.12.0";
+export const CLIENT_VERSION = "0.13.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -459,9 +459,16 @@ export function paymentPolicy(maxUsdc, network = "eip155:8453") {
   });
 }
 
-export function checkPaymentResource(expected, paymentRequired) {
+export function checkPaymentResource(expected, paymentRequired, mcp = false) {
   const resource = paymentRequired.resource?.url;
-  if (resource !== expected.href && resource !== new URL(expected.pathname, expected.origin).href) {
+  const input = paymentRequired.extensions?.bazaar?.info?.input;
+  if (mcp) {
+    const tool = expected.pathname.slice("/api/".length).replaceAll("-", "_");
+    if (resource !== new URL("/mcp", expected.origin).href || input?.type !== "mcp" ||
+        input.toolName !== tool || input.transport !== "streamable-http") {
+      throw new Error("Payment resource does not match the requested MCP tool.");
+    }
+  } else if (input?.type === "mcp" || (resource !== expected.href && resource !== new URL(expected.pathname, expected.origin).href)) {
     throw new Error("Payment resource does not match the requested API operation.");
   }
 }
@@ -474,8 +481,8 @@ function purchasePolicy(endpoint, maxUsdc, network) {
   return (version, offers) => ceiling(version, budget(version, offers));
 }
 
-function checkAuthorization(endpoint, paymentRequired, offer) {
-  checkPaymentResource(endpoint, paymentRequired);
+function checkAuthorization(endpoint, paymentRequired, offer, mcp) {
+  checkPaymentResource(endpoint, paymentRequired, mcp);
   const { extra, maxTimeoutSeconds } = offer;
   if (extra?.name !== (offer.network === "eip155:8453" ? "USD Coin" : "USDC") ||
       extra.version !== "2" || (extra.assetTransferMethod ?? "eip3009") !== "eip3009" ||
@@ -485,7 +492,7 @@ function checkAuthorization(endpoint, paymentRequired, offer) {
 }
 
 // Pass only the typed-data capability to the SDK, never a wallet's transaction methods.
-export async function createBuyer(endpoint, { signer, privateKey, maxUsdc, network = "eip155:8453" }) {
+export async function createBuyer(endpoint, { signer, privateKey, maxUsdc, network = "eip155:8453" }, mcp = false) {
   if (signer != null && privateKey != null) throw new Error("Supply either signer or privateKey, not both.");
   const policy = purchasePolicy(endpoint, maxUsdc, network);
   if (privateKey) {
@@ -511,7 +518,7 @@ export async function createBuyer(endpoint, { signer, privateKey, maxUsdc, netwo
   });
   return new x402Client().register(network, scheme).registerPolicy(policy)
     .onBeforePaymentCreation(({ paymentRequired, selectedRequirements }) =>
-      checkAuthorization(endpoint, paymentRequired, selectedRequirements));
+      checkAuthorization(endpoint, paymentRequired, selectedRequirements, mcp));
 }
 
 // A successful settlement and a usable result are separate facts. Preserve

@@ -36,7 +36,11 @@ function callParams(baseUrl, action, urls, retainAccess = false) {
     name: action.replaceAll("-", "_"), arguments: action.startsWith("x402-") || action.startsWith("gpu-") || action === "weather"
       ? Object.fromEntries(endpoint.searchParams) : { urls: endpoint.searchParams.getAll("url"),
         ...(endpoint.searchParams.has("tableSha256") ? { tableSha256: endpoint.searchParams.get("tableSha256") } : {}) },
-    ...(retainAccess ? { _meta: action === "gpu-history" ? { "com.fetchdelta/retain-gpu-archive": true } : { "com.fetchdelta/retain-watch-access": true } } : {}),
+    ...(retainAccess ? { _meta: {
+      "com.fetchdelta/mcp-discovery": true,
+      ...(action === "gpu-history" ? { "com.fetchdelta/retain-gpu-archive": true } : {}),
+      ...(action === "page-watch-30d" ? { "com.fetchdelta/retain-watch-access": true } : {}),
+    } } : {}),
   };
 }
 
@@ -91,11 +95,11 @@ export async function payMcp(client, baseUrl, action, urls, {
       params.arguments.edition = expected.searchParams.get("edition");
     }
     if (action === "page-watch-30d" && !receiptPath) throw new Error("Watch purchases require a private receipt file.");
-    const wallet = await createBuyer(expected, { signer, privateKey, maxUsdc, network });
+    const wallet = await createBuyer(expected, { signer, privateKey, maxUsdc, network }, true);
     // Reserve durable, exclusive storage before allowing the wallet to sign.
     if (receiptPath) receiptFile = await open(receiptPath, "wx", 0o600);
     const quote = await quoteMcp(client, structuredClone(params));
-    checkPaymentResource(expected, quote.paymentRequired);
+    checkPaymentResource(expected, quote.paymentRequired, true);
     const payload = await wallet.createPaymentPayload(quote.paymentRequired);
     params._meta["x402/payment"] = payload;
     // Exactly one signed attempt. A lost response must not trigger a new purchase.
