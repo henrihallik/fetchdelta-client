@@ -147,6 +147,7 @@ export async function main(argv = process.argv.slice(2)) {
   preview <url|market>
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
   inspect|pay gpu-prices [same options] [--edition <hash>]
+  inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
   preview|inspect|pay weather --city <name> [--country GB] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--edition <hash>]

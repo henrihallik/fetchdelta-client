@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "fetchdelta",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Compare GPU rental costs, find weather windows, research x402 demand and extract public price tables. Free previews; purchases need separate USDC authorization.",
   "author": {
     "name": "FetchDelta",

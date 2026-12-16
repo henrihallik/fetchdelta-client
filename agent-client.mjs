@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.13.0";
+export const CLIENT_VERSION = "0.14.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -16,6 +16,7 @@ const PRODUCTS = {
   weather: { path: "/api/weather", maxUrls: 0, price: "0.005" },
   "gpu-prices": { path: "/api/gpu-prices", maxUrls: 0, price: "0.02" },
   "gpu-history": { path: "/api/gpu-history", maxUrls: 0, price: "2.00" },
+  "gpu-series": { path: "/api/gpu-series", maxUrls: 0, price: "0.05" },
 };
 export const prices = Object.freeze(Object.fromEntries(Object.entries(PRODUCTS).map(([name, p]) => [name, p.price])));
 const USDC = {
@@ -42,8 +43,8 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     for (let i = 0; i < urls.length; i += 2) {
       const key = urls[i].slice(2);
       const value = String(urls[i + 1]);
-      const valid = key === "edition" ? /^[a-f0-9]{64}$/.test(value) : action === "gpu-prices" && (
-        (key === "model" && /^[a-z0-9][a-z0-9-]{0,47}$/i.test(value)) ||
+      const valid = key === "edition" ? /^[a-f0-9]{64}$/.test(value) :
+        key === "model" ? action !== "gpu-history" && /^[a-z0-9][a-z0-9-]{0,47}$/i.test(value) : action === "gpu-prices" && (
         (key === "market" && ["spot", "on_demand"].includes(value)) ||
         (key === "placement" && ["any", "single_node"].includes(value)) ||
         (["gpus", "minVram", "hours"].includes(key) && /^[1-9]\d{0,3}$/.test(value) &&
@@ -205,7 +206,17 @@ export function checkGpuPreview(endpoint, preview) {
       !/^[a-f0-9]{64}$/.test(preview.archive?.sha256) || !(preview.coverage?.weeklyRows > 0))) {
     throw new Error("GPU history unavailable.");
   }
+  if (endpoint.pathname === "/api/gpu-series") {
+    const h = preview.history;
+    const model = (endpoint.searchParams.get("model") || "h100").toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]{0,47}$/.test(h?.model || "") || ![h.model, h.family].includes(model) ||
+        !/^[a-f0-9]{64}$/.test(h.seriesSha256) || !h.series?.some(s => s.weeksWith3Providers >= 2)) {
+      throw new Error("No matching weekly GPU series with enough providers.");
+    }
+    endpoint.searchParams.set("model", h.model);
+  }
   endpoint.searchParams.set("edition", preview.edition);
+  if (endpoint.pathname === "/api/gpu-series") return preview.history.seriesSha256;
   if (endpoint.pathname === "/api/gpu-prices") return preview.comparisonSha256;
 }
 
@@ -294,6 +305,15 @@ export function verifyGpuComparison(body, expected) {
   if (!body || !/^[0-9a-f]{64}$/.test(expected) || expected !== body.comparisonSha256) return false;
   const { edition, query, ranking, singleNode, benchmark, dailyIndex, provenance } = body;
   return expected === sha256(JSON.stringify([edition, query, ranking, singleNode, benchmark, dailyIndex, provenance?.offersFile?.sha256 ?? null]));
+}
+
+export function verifyGpuSeries(body, expected) {
+  if (!body || !/^[0-9a-f]{64}$/.test(expected) || expected !== body.seriesSha256) return false;
+  const { columns, rows, summary, model } = body;
+  return Array.isArray(columns) && columns[0] === "gpu" && Array.isArray(rows) && rows.length > 1 &&
+    rows.every(r => Array.isArray(r) && r.length === columns.length && r[0] === model) &&
+    Array.isArray(summary) && summary.some(s => s?.weeksWith3Providers >= 2) &&
+    expected === sha256(JSON.stringify([columns, rows, summary]));
 }
 
 // Reconcile only the supplied rows, not unseen competitors or live capacity.
@@ -551,6 +571,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
     deliveryError ||= "Pricing evidence does not match the preview";
   } else if (endpoint.pathname === "/api/gpu-history") {
     try { decodeGpuArchive(body, edition); } catch { deliveryError ||= "GPU archive verification failed"; }
+  } else if (endpoint.pathname === "/api/gpu-series" &&
+      (body.model !== endpoint.searchParams.get("model") || !verifyGpuSeries(body, expectedComparison))) {
+    deliveryError ||= "GPU series does not match the preview";
   } else if (endpoint.pathname === "/api/gpu-prices" &&
       (!matchesGpuWorkload(endpoint, body, body.ranking) || body.providers < 2 || body.ranking.length !== body.providers)) {
     deliveryError ||= "GPU comparison does not match the requested workload";
@@ -560,7 +583,10 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
       (typeof body.access?.token !== "string" || !/^[0-9a-f]{64}$/i.test(body.access.token))) {
     deliveryError ||= "Paid watch response has no valid access token";
   }
-  if (expectedComparison) receipt.previewComparisonSha256 = expectedComparison;
+  if (expectedComparison) {
+    if (endpoint.pathname === "/api/gpu-series") receipt.previewSeriesSha256 = expectedComparison;
+    else receipt.previewComparisonSha256 = expectedComparison;
+  }
   if (deliveryError) {
     receipt.deliveryError = deliveryError;
     if (edition) receipt.expectedEdition = edition;
@@ -612,7 +638,7 @@ export async function preparePurchase(baseUrl, action, args = [], {
   return {
     action, method: "GET", url: endpoint.href, paid: false, x402Version: 2,
     scheme, network, asset, payTo, amount, usdc: String(Number(amount) / 1e6), maxTimeoutSeconds,
-    ...(comparisonSha256 ? { comparisonSha256 } : {}),
+    ...(action === "gpu-series" ? { seriesSha256: comparisonSha256 } : comparisonSha256 ? { comparisonSha256 } : {}),
     requiresPrivateReceipt: action === "page-watch-30d" || action === "gpu-history",
   };
 }
@@ -671,6 +697,7 @@ export async function main(argv = process.argv.slice(2)) {
   audit tables --receipt <pinned-resolve-receipt> (offline)
   inspect|pay resolve <url> [--table-sha256 <hash-from-preview>] [--receipt <file>]
   inspect|pay gpu-prices [same options] [--edition <hash>]
+  inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
   preview|inspect|pay weather --city <name> [--country GB] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15]

@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.13.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.14.0
 npx --no-install fetchdelta --help
 ```
 
@@ -26,12 +26,12 @@ With the Vercel skills CLI, list without installing: `npx skills add https://fet
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.13.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.14.0) is a GitHub plugin source, not a listing in an official store. Review its four Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.13.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.14.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -46,7 +46,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.13.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.14.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -57,6 +57,7 @@ Try in a new session: "Using compare-gpu-rentals, check the free preview for eig
 npx --no-install fetchdelta discover
 npx --no-install fetchdelta preview gpu --model h100 --gpus 8 --hours 24
 npx --no-install fetchdelta inspect gpu-prices --model h100-sxm --gpus 8
+npx --no-install fetchdelta prepare gpu-series --model nvidia-h100
 npx --no-install fetchdelta inspect gpu-history
 npx --no-install fetchdelta preview weather --city London --country GB
 npx --no-install fetchdelta inspect weather --lat 59.44 --lon 24.75 --durationHours 3
@@ -80,6 +81,7 @@ These commands need no wallet and cannot pay. `discover` reads the API manifest 
 | `x402-market` | 0.50 USDC | None |
 | `weather` | 0.005 USDC | None |
 | `gpu-prices` | 0.02 USDC | None |
+| `gpu-series` | 0.05 USDC | None |
 | `gpu-history` | 2.00 USDC | None |
 
 Inspect each endpoint for current terms. Both clients use the lower of the product price and `MAX_PAYMENT_USDC`. Even a larger limit cannot raise the catalog price. An agent runner must also enforce its authorized total budget across calls.
@@ -179,12 +181,16 @@ console.table(weekly.map(({ billing, providerMedian, vsDemandPct, breakEvenPct }
   ({ billing, providerMedian, vsDemandPct, breakEvenPct })));
 ```
 
-For [weekly H100 history](https://fetchdelta.com/api/gpu-prices/preview?model=h100-sxm), look at `history`, not the counts for the entire archive. Compare the first and latest weeks, observed week count, billing counts, available reservation terms and up to three real latest-week rows (`history.sampleRows` in `archive.columns` order). History is by family, not the specific node or variant. A null history means no matching sample: check `archive.models` before considering the archive. Rental model IDs are listed separately in `models`. Do not buy again for another model in the same edition.
+For [weekly H100 history](https://fetchdelta.com/api/gpu-prices/preview?model=h100-sxm), look at `history`, not the counts for the entire archive. Compare the first and latest weeks, observed week count, billing counts, available reservation terms and up to three real latest-week rows (`history.sampleRows` in `archive.columns` order). History is by family, not the specific node or variant. A null history means no matching sample: check `archive.models` before considering the archive. Rental model IDs are listed separately in `models`. Do not buy a second copy of the all-model archive to obtain another model.
 
 The weekly series comes from [GetDeploying GPU rental price history](https://getdeploying.com/dataset/gpu-prices) ([weekly JSON](https://getdeploying.com/dataset/gpu-prices/weekly.json)). A single source supplies rates for each edition: [United Compute GPU Price Tracker](https://unitedcompute.ai/gpu-price-tracker) ([offer data](https://github.com/United-Compute/gpu-price-tracker)), or [GPU Economy](https://gpueconomy.com/prices.json) ([specs](https://gpueconomy.com/gpus.json)) as fallback. United Compute estimates use fresh in-stock datacenter offers at the source timestamp, before VAT. Excludes resellers, community hosts and GPU partitions. Multi-GPU rates bill every GPU in the unit. All sources are [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). FetchDelta filters, groups, ranks and derives analytics. Keep the edition's attribution and provider links with shared data. No endorsement.
 
 - `gpu-prices` compares the cheapest matching rate per provider, ranked by whole-unit cost. Options: `--model h100` (family or variant), `--gpus 1` (1-1024 concurrent GPUs), `--hours 24` (1-8760), `--market on_demand` or `spot`, and optional `--minVram 80` (GB per GPU). Use `--placement single_node` to require one listed unit. Check `singleNodeProviders` before paying. For multiple GPUs, `--placement any` (default) also includes `singleNode.ranking` when available and `singleNode.premiumUsd` above the cheapest unrestricted estimate. Per-GPU rates assume linear scaling; node prices bill all GPUs on a node. Verify interconnect separately. Variants can differ in performance. The source rate snapshot must be less than 14 days old, weekly data under four days old. Spot instances may be interrupted. Verify capacity, configurations, taxes and add-ons separately.
 - `gpu-history` delivers a JSON dataset with source information, column names (`columns`), weekly arrays (`rows`), benchmarks and rate objects (`rates`). It includes spot spreads, reservation break-even utilization and exact 4/13/26/52-week trends. Comparisons need three or more providers on each side. Missing comparisons are null. The latest week can change. Coverage varies by model. No model or workload options.
+
+- `gpu-series` returns the weekly rows for one family as plain JSON, without daily indexes or rental listings. Pick the family ID in `archive.models`, for example `--model nvidia-h100`. Check `history.series` for dates, gaps and comparison counts per term. At least one term needs two weeks with three or more providers. The summary weights qualifying weeks equally and skips missing spreads; `cheaperWeeks` counts strictly negative spreads. The full archive includes these rows.
+
+Save `history.seriesSha256` from the preview or `seriesSha256` from `prepare`. Skip a matching checksum even when an unrelated rate changed the global edition. For a new series, pin that preview's `--edition`. Both clients check the family, edition and digest on delivery. To verify offline, use `verifyGpuSeries(receipt.body, expectedHash)`, or compute SHA-256 over UTF-8 `JSON.stringify([columns, rows, summary])` in wire key order with no trailing newline. This checks consistency with the preview, not source accuracy.
 
 For a daily series check `dailyIndex` in the preview: exact GPU ID, first and last date, close count and most recent sample. A matching `gpu-prices` result includes `dailyIndex.rows`. A null index means unavailable. The all-model archive includes `dailyIndexes` for the IDs in `coverage.dailyModels`; check this separately from weekly coverage. Do not buy both products for the same data.
 
@@ -274,7 +280,7 @@ Pass `receiptPath` to `payForRequest` to reserve a new owner-only file before si
 ## FetchDelta MCP Tools
 
 The remote Streamable HTTP endpoint is `https://fetchdelta.com/mcp`. It exposes
-`catalog`, `preview_gpu`, `gpu_prices`, `gpu_history`, `preview_weather`, `weather`,
+`catalog`, `preview_gpu`, `gpu_prices`, `gpu_series`, `gpu_history`, `preview_weather`, `weather`,
 `preview_market`, `x402_scout`, `x402_market`, `preview_page`, `resolve`, `diff`, `pricing_snapshot`,
 `page_watch_30d` and `poll_watch`. No API account or stored MCP session is needed.
 The hosted Cloudflare Worker provides MCP; the local Express app provides HTTP APIs only.
@@ -282,6 +288,7 @@ The hosted Cloudflare Worker provides MCP; the local Express app provides HTTP A
 ```sh
 npx --no-install fetchdelta-mcp tools
 npx --no-install fetchdelta-mcp preview gpu --model h100
+npx --no-install fetchdelta-mcp inspect gpu-series --model nvidia-h100
 npx --no-install fetchdelta-mcp inspect gpu-history
 npx --no-install fetchdelta-mcp preview market
 npx --no-install fetchdelta-mcp inspect x402-scout --category Data
