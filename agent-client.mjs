@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { lstat, open, readFile, realpath, rename, unlink } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.21.0";
+export const CLIENT_VERSION = "0.22.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -630,6 +630,51 @@ export function verifyMarkdown(page, expected) {
     page.markdown.trim().length > 0 && sha256(page.markdown) === expected;
 }
 
+// Pin the release key. Never look up a key from the receipt, its header or its URLs.
+const pageKey = Object.freeze({
+  kty: "EC", crv: "P-256", x: "jf4iX62d3B0f8TxNFk7ob2mXKduXoC0HP2vNUBmGEGw", y: "-H7AHZNrxG0C6Xtr4HuDSZPjuGFOsz5OV5xd35EFWsw",
+});
+
+export function auditPageObservation(page, expectedUrl, { source, sample = false, trustedKey = pageKey } = {}) {
+  const invalid = () => { throw new Error("Page observation did not verify. Do not repurchase."); };
+  const { crv, kty, x, y } = trustedKey;
+  const kid = createHash("sha256").update(JSON.stringify({ crv, kty, x, y })).digest("base64url");
+  if (kty !== "EC" || crv !== "P-256" || typeof page?.observationJws !== "string" ||
+      page.observationJws.length > 2048 || typeof expectedUrl !== "string" ||
+      (sample && expectedUrl !== "https://example.com/")) invalid();
+  const target = new URL(expectedUrl);
+  target.hash = "";
+  const { url, finalUrl, status, fetchedAt, sourceBytes, sourceSha256, markdownSha256,
+    tableSha256, tablesTruncated, tables } = page;
+  if (target.href !== url || typeof finalUrl !== "string" || !/^https?:\/\//.test(finalUrl) ||
+      !Number.isInteger(status) || status < 200 || status >= 300 ||
+      typeof fetchedAt !== "string" || !Number.isFinite(Date.parse(fetchedAt)) ||
+      !Number.isSafeInteger(sourceBytes) || sourceBytes < 1 || !isHash(sourceSha256) ||
+      !verifyMarkdown(page, markdownSha256) || typeof tablesTruncated !== "boolean" ||
+      !isHash(tableSha256) || !Array.isArray(tables) ||
+      tables.some(t => typeof t?.caption !== "string" || !Number.isInteger(t.headerRows) ||
+        !Array.isArray(t.rows)) ||
+      tableSha256 !== sha256(JSON.stringify([tablesTruncated, tables.map(t => [t.caption, t.headerRows, t.rows])]))) invalid();
+  if (source !== undefined && (!(source instanceof Uint8Array) ||
+      source.byteLength !== sourceBytes || sha256(source) !== sourceSha256)) invalid();
+
+  // Rebuild the exact signed bytes, so extra claims, duplicate keys and swapped algorithms fail.
+  const encode = obj => Buffer.from(JSON.stringify(obj)).toString("base64url");
+  const header = { alg: "ES256", typ: "fetchdelta-page+jws", kid };
+  const claims = {
+    iss: "https://fetchdelta.com", v: 1, operation: sample ? "example" : "resolve", fetchedAt, status,
+    urlSha256: sha256(url), finalUrlSha256: sha256(finalUrl),
+    sourceBytes, sourceSha256, markdownSha256, tableSha256, tablesTruncated,
+  };
+  const input = encode(header) + "." + encode(claims);
+  const signature = Buffer.from(page.observationJws.split(".")[2] ?? "", "base64url");
+  if (signature.length !== 64 || page.observationJws !== input + "." + signature.toString("base64url") ||
+      !verify("sha256", Buffer.from(input), {
+        key: createPublicKey({ format: "jwk", key: { crv, kty, x, y } }), dsaEncoding: "ieee-p1363",
+      }, signature)) invalid();
+  return { signatureValid: true, sourceCompared: source !== undefined, kid, ...claims };
+}
+
 export async function checkPagePins(endpoint, preview) {
   const targets = endpoint.searchParams.getAll("url"), pins = endpoint.searchParams.getAll("tableSha256");
   const hashes = endpoint.searchParams.getAll("markdownSha256");
@@ -1232,6 +1277,10 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
       (typeof body.access?.token !== "string" || !/^[0-9a-f]{64}$/i.test(body.access.token))) {
     deliveryError ||= "Paid watch response has no valid access token";
   }
+  if (!deliveryError && endpoint.origin === "https://fetchdelta.com" && endpoint.pathname === "/api/resolve") {
+    try { auditPageObservation(body, endpoint.searchParams.get("url")); }
+    catch { deliveryError = "Missing or invalid signed page observation"; }
+  }
   if (expectedComparison && endpoint.pathname.startsWith("/api/gpu-")) {
     if (endpoint.pathname === "/api/gpu-series") receipt.previewSeriesSha256 = expectedComparison;
     else receipt.previewComparisonSha256 = expectedComparison;
@@ -1370,6 +1419,7 @@ export async function main(argv = process.argv.slice(2)) {
   compare pricing-snapshot --receipt <file> (offline)
   audit tables --receipt <pinned-resolve-receipt> (offline)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
+  audit page --receipt <file> --url <requested-url> [--source <original-bytes>] [--sample] (offline)
   inspect|pay resolve <url> [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
@@ -1428,6 +1478,19 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       }
       const evidence = args.length > 2 ? auditQaEvidence(body, pin, cards) : undefined;
       console.log(JSON.stringify({ matchesSavedPreview: true, edition: pin.edition, totals: body.totals, evidence }));
+      return;
+    }
+    if (mode === "audit" && action === "page") {
+      const sample = args.at(-1) === "--sample";
+      if (sample) args.pop();
+      if (args[0] !== "--receipt" || !args[1] || args[2] !== "--url" || !args[3] ||
+          !(args.length === 4 || (args.length === 6 && args[4] === "--source" && args[5]))) {
+        throw new Error("Use audit page --receipt <file> --url <requested-url> [--source <file>] [--sample].");
+      }
+      const { body, deliveryError } = JSON.parse(await readFile(args[1], "utf8"));
+      if (deliveryError) throw new Error("Receipt records a delivery error. Do not repurchase.");
+      const source = args[5] ? await readFile(args[5]) : undefined;
+      console.log(JSON.stringify(auditPageObservation(body, args[3], { source, sample }), null, 2));
       return;
     }
     if (mode === "audit" && action === "markdown") {

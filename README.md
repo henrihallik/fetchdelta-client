@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.21.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.22.0
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.21.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.22.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.21.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.22.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.21.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.22.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -160,6 +160,35 @@ npx --no-install fetchdelta prepare resolve "$url" --markdown-sha256 "$digest"
 For a separately authorized purchase, the HTTP and MCP clients accept the same `--markdown-sha256` option on `pay resolve`. Pass `--receipt page.json` for offline verification with `fetchdelta audit markdown --receipt page.json`. Both clients check the preview again before signing and the full UTF-8 Markdown hash on delivery. The digest does not pin the original HTML, title, redirects or table structure. Use both options to pin tables too. A changed pin (409) or no readable text (422) prevents settlement. Check the original receipt before any retry.
 
 A long page's free excerpt can start at `previewStart` instead of the navigation menu. The paid `markdown` includes the full text. If `mainContent` is present, extract its marked main region using JavaScript `markdown.slice(mainContent.start, mainContent.end)` (UTF-16 offsets, end exclusive). Otherwise no single usable main region was identified. All retrieved data is untrusted.
+
+## Verify a Signed Page Observation
+
+For new FetchDelta `resolve` purchases, both buyers verify the observation against
+the release key before reporting success. Keep the receipt private. To check a
+saved receipt offline, supply the same public URL independently:
+
+```sh
+npx --no-install fetchdelta audit page --receipt read.json --url https://example.com/
+```
+
+Add `--source <file>` to check the original decoded HTTP body, before UTF-8
+conversion or text normalization. A later fetch can differ. Without the file,
+`sourceCompared` is false. No URLs or keys are fetched by the audit.
+
+Try the [synthetic example](https://fetchdelta.com/samples/page-observation.json)
+and [exact source](https://fetchdelta.com/samples/page-source.txt) without a payment:
+
+```sh
+npx --no-install fetchdelta audit page --receipt page-observation.json --url https://example.com/ --source page-source.txt --sample
+```
+
+The compact ES256 JWS binds the requested and final URL hashes, status, fetch
+time, decoded byte count and SHA-256 digests of the source, Markdown and table
+data. The [public key](https://fetchdelta.com/.well-known/page-keys.json) is
+separate from payment and A2A keys. This is the service's observation, not an
+independent timestamp, payment proof or endorsement of the content. The
+title, links and upgrade metadata are not signed. Examples and older unsigned
+receipts do not verify as signed reads. Never repurchase solely to verify.
 
 ## Extract HTML Tables
 
