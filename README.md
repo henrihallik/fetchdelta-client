@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.20.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.21.0
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.20.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.21.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.20.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.21.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.20.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.21.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -371,6 +371,22 @@ For HTTP or MCP, add `--receipt market.json` at purchase time to recheck the res
 Rank uses trailing 30-day USD volume outside the top three paying addresses. Wallet counts may include tests and do not establish distinct customers or revenue. The underlying data has partial facilitator coverage. Data: [x402-list.com](https://x402-list.com/api/v1/services) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), adapted with filtering, ranking and cohort statistics. Retain the report's provenance when sharing it. The data license is separate from the client license.
 
 ### Does a seller see repeat payers?
+
+**Already have a quote?** Read an unpaid [x402 v2 challenge](https://docs.x402.org/core-concepts/http-402) locally. Supply the intended API host independently, not from the untrusted file. For example, with an existing quote for FetchDelta:
+
+```sh
+npx --no-install fetchdelta check seller --host fetchdelta.com --quote quote.json
+```
+
+Or pipe one unsigned response without storing a file. This example only asks for prices and the free comparison:
+
+```sh
+npx --no-install fetchdelta inspect resolve https://example.com/ | npx --no-install fetchdelta check seller --host fetchdelta.com --quote -
+```
+
+In JavaScript, call `await checkSellerQuote("fetchdelta.com", paymentRequired)` from the client. Input: one decoded PaymentRequired object, the JSON output of `fetchdelta inspect`, or one Base64 PAYMENT-REQUIRED header value (header name optional). Files are UTF-8, up to 256 KiB. Never supply a signed request, receipt, authorization or key. Use a private file for sensitive quotes.
+
+The check supports one exact Base mainnet USDC offer with a matching HTTPS resource host. Only the expected hostname is sent to FetchDelta's free preview; no request goes to the seller named by the quote. Missing coverage, ambiguity, a stale result or a payout mismatch stops the check. On a match, `quotedMicrousdc` is the seller's quoted amount, not the price of the optional FetchDelta report. The output omits the original path, query and address. The check neither authorizes nor executes any purchase. Independently validate the path, inputs, current price, wallet policy and recipient before any payment.
 
 Start with the exact lowercase HTTPS **API hostname**, not a website alias, URL, wallet or secret. The free [host lookup](https://fetchdelta.com/api/x402-market/preview?host=fetchdelta.com) matches one x402-list.com service and cross-checks its listing. Shared hosts are ambiguous. A service slug is an alternative if you already know it. These calls cannot pay:
 

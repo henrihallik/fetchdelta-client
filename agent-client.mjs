@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.20.0";
+export const CLIENT_VERSION = "0.21.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -225,6 +225,82 @@ export async function previewMarket(baseUrl, fetchImpl = fetch, service = null) 
   return data;
 }
 
+// Decode an existing challenge locally. Never contact an endpoint named by the quote.
+const QUOTE_FILE_LIMIT = 256 * 1024;
+async function readQuote(path) {
+  const limitError = "Expected one unpaid quote up to 256 KiB.";
+  if (path !== "-") return readBoundedFile(path, QUOTE_FILE_LIMIT, limitError);
+  if (process.stdin.isTTY) throw new Error("Pipe one unpaid quote to --quote -.");
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of process.stdin) {
+    bytes += chunk.length;
+    if (bytes > QUOTE_FILE_LIMIT) throw new Error(limitError);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+function sellerQuote(host, input) {
+  if (!isHost(host)) throw new Error("Expected the independent lowercase API hostname.");
+  let quote = input;
+  if (typeof input === "string") {
+    try {
+      if (Buffer.byteLength(input) > QUOTE_FILE_LIMIT) throw new Error();
+      let raw = input.trim();
+      if (!raw.startsWith("{")) {
+        raw = raw.replace(/^payment-required:[ \t]*/i, "");
+        const bytes = Buffer.from(raw, "base64");
+        if (bytes.toString("base64") !== raw) throw new Error();
+        raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      }
+      quote = JSON.parse(raw);
+    } catch { throw new Error("Expected an unpaid x402 JSON quote or PAYMENT-REQUIRED header up to 256 KiB."); }
+  }
+  if (quote?.status === 402 && quote.paymentRequired) {
+    if ("accepts" in quote || "resource" in quote) throw new Error("Ambiguous seller quote. Stop before payment.");
+    quote = quote.paymentRequired;
+  }
+  const resource = quote?.resource?.url;
+  if (typeof resource !== "string" || !resource.startsWith("https://" + host + "/") ||
+      /[\s\\#]/.test(resource) || !URL.canParse(resource) || new URL(resource).hostname !== host) {
+    throw new Error("Quote resource does not match the expected HTTPS host. Stop before payment.");
+  }
+  const offer = quote.accepts?.[0];
+  if (quote.x402Version !== 2 || ("status" in quote && quote.status !== 402) ||
+      !Array.isArray(quote.accepts) || quote.accepts.length !== 1 ||
+      offer?.scheme !== "exact" || offer.network !== "eip155:8453" ||
+      typeof offer.asset !== "string" || offer.asset.toLowerCase() !== USDC[offer.network] ||
+      typeof offer.payTo !== "string" || !/^0x[0-9a-f]{40}$/i.test(offer.payTo) || /^0x0+$/i.test(offer.payTo) ||
+      typeof offer.amount !== "string" || !/^[1-9][0-9]{0,77}$/.test(offer.amount) || BigInt(offer.amount) >= (1n << 256n) ||
+      !Number.isSafeInteger(offer.maxTimeoutSeconds) || offer.maxTimeoutSeconds < 1) {
+    throw new Error("Expected one exact Base mainnet USDC offer in an x402 v2 challenge. Stop before payment.");
+  }
+  return offer;
+}
+
+export async function checkSellerQuote(host, input, fetchImpl = fetch) {
+  const { payTo, amount } = sellerQuote(host, input);
+  const data = await previewMarket("https://fetchdelta.com", fetchImpl, { host, payTo });
+  const { service, from, until, transfers } = data.selection;
+  const end = Date.parse(until);
+  const age = Date.now() - end;
+  const path = "/api/x402-scout?" + new URLSearchParams({ service, edition: data.edition });
+  const report = data.offers[0];
+  if (typeof from !== "string" || typeof until !== "string" || data.asOf !== until ||
+      end - Date.parse(from) !== 30 * 86400000 || new Date(from).toISOString() !== from || new Date(end).toISOString() !== until ||
+      age >= 36 * 3600000 || age < -300000 || !Array.isArray(data.offers) || data.offers.length !== 1 ||
+      report.path !== path || report.method !== "GET" || report.protocol !== "x402") {
+    throw new Error("Stale or inconsistent seller preview. Stop before payment.");
+  }
+  return {
+    matchesListedPayout: true, host, service, quotedMicrousdc: amount, from, until, transfers,
+    optionalReport: { method: "GET", path, usdc: prices["x402-scout"] },
+    note: "Listed Base USDC payout only. Not identity, delivery, price approval or verified purchases. No payment made.",
+    sources: ["x402-list.com (CC BY 4.0, filtered by FetchDelta)", "ACHIVX Stablecoin Scanner (stablescan.achivx.com)"],
+  };
+}
+
 export async function previewGpu(endpoint, fetchImpl = fetch) {
   const url = new URL("/api/gpu-prices/preview", validateBaseUrl(endpoint));
   url.search = new URL(endpoint).search;
@@ -332,7 +408,7 @@ export function qaRequest(input) {
   return body;
 }
 
-async function readQaBytes(path, limit, error) {
+async function readBoundedFile(path, limit, error) {
   const file = await open(path, "r");
   try {
     const stat = await file.stat();
@@ -345,7 +421,7 @@ async function readQaBytes(path, limit, error) {
 }
 
 async function readQaFile(path, batch) {
-  const bytes = await readQaBytes(path, batch ? 4 * 1024 * 1024 : 16384,
+  const bytes = await readBoundedFile(path, batch ? 4 * 1024 * 1024 : 16384,
     batch ? "Expected a directory file up to 4 MiB." : "Expected a JSON record file up to 16 KiB.");
   try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
   catch { throw new Error("Invalid UTF-8 data-qa file."); }
@@ -1282,6 +1358,7 @@ export async function main(argv = process.argv.slice(2)) {
   discover
   preview <url>
   preview market [--service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
+  check seller --host <expected API hostname> --quote <file | -> (unpaid JSON or PAYMENT-REQUIRED, only host sent)
   shortlist data-qa --records <directory.json> [--limit 1..10] (T1 only, offline)
   preview|inspect|prepare|pay data-qa (--record <file> | --records <file> --pick <recordSha256>) [--edition <hash>] [--receipt <file> for pay]
   audit data-qa --receipt <file> [--a2a-card <file>] [--mcp-card <file>] (offline)
@@ -1324,6 +1401,15 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       console.log(JSON.stringify(matchPaymentReceipt(await read(action), await read(args[0])), null, 2));
       return;
     }
+    if (mode === "check" && action === "seller") {
+      if (args.length !== 4 || args[0] !== "--host" || args[2] !== "--quote" || !args[3]) {
+        throw new Error("Use check seller --host <expected API hostname> --quote <file>.");
+      }
+      const bytes = await readQuote(args[3]);
+      const raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      console.log(JSON.stringify(await checkSellerQuote(args[1], raw), null, 2));
+      return;
+    }
     if (mode === "shortlist" && action === "data-qa") {
       console.log(JSON.stringify(await shortlistQa(args), null, 2));
       return;
@@ -1338,7 +1424,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       for (let i = 2; i < args.length; i += 2) {
         const kind = args[i] === "--mcp-card" ? "mcp" : args[i] === "--a2a-card" ? "a2a" : null;
         if (!kind || cards[kind] || !args[i + 1]) throw new Error(usage);
-        cards[kind] = await readQaBytes(args[i + 1], 262144, "Expected card bytes up to 256 KiB.");
+        cards[kind] = await readBoundedFile(args[i + 1], 262144, "Expected card bytes up to 256 KiB.");
       }
       const evidence = args.length > 2 ? auditQaEvidence(body, pin, cards) : undefined;
       console.log(JSON.stringify({ matchesSavedPreview: true, edition: pin.edition, totals: body.totals, evidence }));
