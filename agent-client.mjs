@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { lstat, open, readFile, realpath, rename, unlink } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
+import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.29.1";
+export const CLIENT_VERSION = "0.30.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -25,6 +25,9 @@ const USDC = {
   "eip155:84532": "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
 };
 const BASE_RECEIVER = "0x788aa4a08da3025c5b5a68be80752ca244e73158";
+const recoveryOrigin = "https://fetchdelta.com";
+const recoveryHeader = "X-FetchDelta-Recovery";
+const recoverableActions = ["gpu-prices", "gpu-series", "gpu-history", "weather", "x402-market", "x402-scout"];
 const isService = value => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,159}$/.test(value);
 const isHost = value => typeof value === "string" && value.length <= 253 &&
   /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(value);
@@ -1378,6 +1381,11 @@ export function auditDelivery(receipt, { sample = false, trustedKey = receiptKey
     if (claims.sample !== true || receipt.synthetic !== true || payment || a ||
         transaction !== undefined || submittedAt !== undefined || settledAt !== undefined) invalid();
   } else {
+    if (claims.attemptSha256 !== undefined || a?.recoverable) {
+      if (!isHash(claims.attemptSha256) || (a && (!/^0x[0-9a-f]{40}$/i.test(a.from) ||
+          !/^0x[0-9a-f]{64}$/i.test(a.nonce) ||
+          claims.attemptSha256 !== sha256([network, a.from.toLowerCase(), a.nonce.toLowerCase()].join(":"))))) invalid();
+    }
     if (receipt.synthetic || claims.sample !== undefined || !payment || payment.success !== true ||
         typeof transaction !== "string" || !/^0x[0-9a-f]{64}$/.test(transaction) ||
         typeof payment.transaction !== "string" || transaction !== payment.transaction.toLowerCase() ||
@@ -1424,7 +1432,7 @@ export function purchaseArgs(mode, args) {
 // A signed request can settle even when the response never reaches us. Sync
 // its correlation fields before releasing the signature, then replace the
 // pending record only once we have a complete receipt on the same filesystem.
-export async function reserveReceipt(path) {
+export async function reserveReceipt(path, recovery) {
   if (!path) return null;
   const file = await open(path, "wx", 0o600);
   return {
@@ -1432,7 +1440,8 @@ export async function reserveReceipt(path) {
       const { from, to, value, validAfter, validBefore, nonce } = message;
       this.authorization = { operation, requestSha256: requestHash, network, asset: domain.verifyingContract,
         from, to, value: String(value), validAfter: String(validAfter), validBefore: String(validBefore), nonce };
-      await file.writeFile(JSON.stringify({ settlement: "unknown", authorization: this.authorization }, null, 2) + "\n");
+      if (recovery) this.authorization.recoverable = true;
+      await file.writeFile(JSON.stringify({ settlement: "unknown", authorization: this.authorization, recovery }, null, 2) + "\n");
       await file.sync();
     },
     async save(receipt) {
@@ -1440,7 +1449,8 @@ export async function reserveReceipt(path) {
       const next = await open(temp, "wx", 0o600);
       try {
         try {
-          await next.writeFile(JSON.stringify({ ...receipt, authorization: this.authorization }, null, 2) + "\n");
+          await next.writeFile(JSON.stringify({ ...receipt, authorization: this.authorization,
+            ...(recovery && receipt.deliveryError && { recovery }) }, null, 2) + "\n");
           await next.sync();
         } finally {
           await next.close();
@@ -1493,7 +1503,7 @@ export async function createBuyer(endpoint, { signer, privateKey, maxUsdc, netwo
 
 // A successful settlement and a usable result are separate facts. Preserve
 // the private receipt even if the returned edition, archive or token is bad.
-export async function finishPurchase(endpoint, receipt, file, deliveryError, expectedComparison, qaPin) {
+export async function finishPurchase(endpoint, receipt, file, deliveryError, expectedComparison, qaPin, authorization = file?.authorization) {
   const { payment, body } = receipt;
   const tx = payment?.transaction;
   if (payment?.success !== true || typeof tx !== "string" || !/^0x[0-9a-f]{64}$/i.test(tx)) {
@@ -1571,7 +1581,7 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   }
   if (!deliveryError && endpoint.origin === "https://fetchdelta.com" && "deliveryJws" in receipt) {
     try {
-      auditDelivery({ ...receipt, authorization: file?.authorization },
+      auditDelivery({ ...receipt, authorization },
         { expectedRequestSha256: requestSha256(endpoint, qaPin) });
     } catch { deliveryError = "Missing or invalid signed delivery receipt"; }
   }
@@ -1646,10 +1656,16 @@ export async function preparePurchase(baseUrl, action, args = [], {
 
 export async function payForRequest(endpoint, {
   signer, privateKey, maxUsdc, network, fetchImpl = fetch, receiptPath, input, expectedRequestSha256,
+  recoverable = false,
 } = {}) {
   if (!signer && !privateKey) throw new Error("An authorized signer or privateKey is required for pay mode.");
   endpoint = validateBaseUrl(endpoint);
   if (!Object.values(PRODUCTS).some(p => p.path === endpoint.pathname)) throw new Error("Unknown paid operation.");
+  if (typeof recoverable !== "boolean" || (recoverable && (!receiptPath || endpoint.origin !== recoveryOrigin ||
+      endpoint.hash || (network ?? "eip155:8453") !== "eip155:8453" ||
+      !recoverableActions.some(action => PRODUCTS[action].path === endpoint.pathname)))) {
+    throw Error("Recovery needs an HTTP GPU, weather or market purchase on FetchDelta Base with --receipt.");
+  }
   if (endpoint.searchParams.has("includeSource") && !receiptPath) throw new Error("Source purchases require a private receipt file.");
   const qa = endpoint.pathname === PRODUCTS["data-qa"].path;
   if (qa && (endpoint.search || endpoint.hash) || !qa && input !== undefined) throw new Error("Unexpected payment parameters.");
@@ -1657,11 +1673,38 @@ export async function payForRequest(endpoint, {
   const qaPin = qa && pinQa(requestBody, await previewQa(endpoint.origin, requestBody, fetchImpl));
   const expectedComparison = !qa && await pinPurchase(endpoint, fetchImpl);
   checkRequestPin(endpoint, qaPin, expectedRequestSha256);
-  const file = await reserveReceipt(receiptPath);
+  const recovery = recoverable ? {
+    key: randomBytes(32).toString("hex"), args: [...endpoint.searchParams].flatMap(([k, v]) => ["--" + k, v]),
+    expectedComparison,
+  } : undefined;
+  if (recovery) {
+    const rebuilt = buildEndpoint(recoveryOrigin, endpoint.pathname.slice(5), recovery.args);
+    if (requestSha256(rebuilt) !== requestSha256(endpoint) || Buffer.byteLength(JSON.stringify(recovery)) > 8192) {
+      throw Error("Invalid recovery parameters. No payment attempted.");
+    }
+  }
+  const file = await reserveReceipt(receiptPath, recovery);
   try {
     const wallet = await createBuyer(endpoint, { signer, privateKey, maxUsdc, network, qaPin }, false, file);
     const { wrapFetchWithPayment } = await import("@x402/fetch");
-    const paidFetch = wrapFetchWithPayment(fetchImpl, wallet);
+    const paidFetch = wrapFetchWithPayment(recovery ? async request => {
+      const signed = request.headers.has("payment-signature");
+      if (request.url !== endpoint.href || request.redirect !== "error" || request.method !== "GET" ||
+          (signed && !file.authorization)) throw Error("Unexpected recovery target. Do not retry.");
+      request.headers.set(recoveryHeader, "v1");
+      if (signed) request.headers.set("Authorization", "Bearer fd1_" + recovery.key);
+      let response;
+      try { response = await fetchImpl(request); }
+      catch {
+        throw Error(signed ? "Delivery interrupted. Keep the pending file and use recover. Do not repurchase."
+          : "Quote unavailable. No payment attempted.");
+      }
+      if (!signed && (response.status !== 402 || response.headers.get(recoveryHeader) !== "v1")) {
+        await response.body?.cancel();
+        throw Error("No recoverable offer. No payment attempted.");
+      }
+      return response;
+    } : fetchImpl, wallet);
     const response = await paidFetch(endpoint, {
       headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(90000),
       ...(qa ? qaInit(requestBody) : {}),
@@ -1670,14 +1713,62 @@ export async function payForRequest(endpoint, {
     try { payment = decodeHeader(response.headers.get("PAYMENT-RESPONSE")); } catch {
       throw new Error("Invalid settlement header. Do not retry an uncertain payment.");
     }
-    if (!response.ok && !payment?.success) return await readJsonResponse(response);
+    if (!response.ok && !payment?.success) {
+      if (recovery) throw Error(`HTTP ${response.status}. Keep the pending file. Do not retry an uncertain payment.`);
+      return await readJsonResponse(response);
+    }
     const body = await response.json().catch(() => null);
+    if (recovery && !body) throw Error("Delivery interrupted. Keep the pending file and use recover. Do not repurchase.");
     const deliveryJws = response.headers.get("X-FetchDelta-Receipt");
     return await finishPurchase(endpoint, { status: response.status, payment, body, deliveryJws }, file,
       response.ok ? undefined : "Delivery returned HTTP " + response.status, expectedComparison, qaPin);
   } finally {
     await file?.close();
   }
+}
+
+// Recovery reads one confirmed result, never a quote. Ignore API_BASE_URL,
+// wallet configuration and any destinations supplied by the pending file.
+export async function recoverPurchase(path, output, fetchImpl = fetch) {
+  const invalid = () => { throw Error("Expected a private pending recovery file. Do not repurchase."); };
+  let pending;
+  try { pending = JSON.parse(await readBoundedFile(path, 2 * 1024 * 1024, "Invalid checkpoint.")); }
+  catch { invalid(); }
+  const { authorization: auth, recovery } = pending || {};
+  const action = recoverableActions.find(name => PRODUCTS[name].path === auth?.operation);
+  const interrupted = pending?.settlement === "unknown" && !pending.payment && !pending.body;
+  const damaged = pending?.deliveryError && pending.payment?.success === true;
+  if ((!interrupted && !damaged) || !output || !action ||
+      auth?.recoverable !== true || auth.network !== "eip155:8453" || !/^0x[a-f0-9]{64}$/i.test(auth.nonce) ||
+      !/^0x[a-f0-9]{40}$/i.test(auth.from) || !isHash(recovery?.key) || !Array.isArray(recovery.args) ||
+      recovery.args.length > 32 || !recovery.args.every(a => typeof a === "string")) invalid();
+  let endpoint;
+  try { endpoint = buildEndpoint(recoveryOrigin, action, recovery.args); } catch { invalid(); }
+  if (auth.requestSha256 !== requestSha256(endpoint) || !isHash(endpoint.searchParams.get("edition")) ||
+      !purchasePolicy(endpoint, prices[action], auth.network)(2, [{ scheme: "exact", network: auth.network,
+        amount: auth.value, asset: auth.asset, payTo: auth.to }]).length ||
+      (["gpu-prices", "gpu-series"].includes(action) || action === "x402-scout" && !endpoint.searchParams.has("service")
+        ? !isHash(recovery.expectedComparison) : recovery.expectedComparison !== undefined)) invalid();
+  let receipt;
+  try {
+    const response = await fetchImpl(recoveryOrigin + "/api/purchases/recover", {
+      method: "GET", headers: { accept: "application/json", authorization: "Bearer fd1_" + recovery.key },
+      redirect: "error", cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(30000),
+    });
+    if (response.status !== 200 || response.headers.get(recoveryHeader) !== "recovered-v1") throw Error();
+    receipt = { status: 200, payment: decodeHeader(response.headers.get("Payment-Response")),
+      body: await response.json(), deliveryJws: response.headers.get("X-FetchDelta-Receipt") };
+    if (damaged && receipt.payment?.transaction?.toLowerCase() !== pending.payment.transaction.toLowerCase()) throw Error();
+    await finishPurchase(endpoint, receipt, null, undefined, recovery.expectedComparison, undefined, auth);
+  } catch {
+    throw Error("No verified recovery available. Keep the pending file. Outcome uncertain; do not repurchase.");
+  }
+  const file = await open(output, "wx", 0o600);
+  try {
+    await file.writeFile(JSON.stringify({ ...receipt, authorization: auth }, null, 2) + "\n");
+    await file.sync();
+  } finally { await file.close(); }
+  return { recovered: true, paidAgain: false, action, transaction: receipt.payment.transaction, receiptFile: output };
 }
 
 export async function pollWatch(receipt, baseUrl, fetchImpl = fetch) {
@@ -1733,13 +1824,22 @@ export async function main(argv = process.argv.slice(2)) {
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
   prepare <action> [same arguments as inspect] (unpaid, checked URL and amount)
   reconcile <private-receipt-file> <rpc-transaction-receipt-file> (offline, no finality check)
-  pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>]
+  pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>] [--recoverable]
+  --recoverable (last, HTTP only): GPU, weather or market on FetchDelta Base. Requires --receipt.
+  recover --receipt <pending-file> --out <new-file> (up to 24h, no wallet or new payment)
   poll <receipt-file>
 
 Watch purchases require --receipt. The private token is stored with mode 0600.
 Paid calls need: npm install @x402/fetch@2.7.0 @x402/evm@2.7.0 viem@2.47.4
 Environment: API_BASE_URL (default https://fetchdelta.com), EVM_PRIVATE_KEY,
 MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).`);
+      return;
+    }
+    if (mode === "recover") {
+      if (action !== "--receipt" || args.length !== 3 || args[1] !== "--out" || !args[0] || !args[2]) {
+        throw Error("Use recover --receipt <pending-file> --out <new-file>.");
+      }
+      console.log(JSON.stringify(await recoverPurchase(args[0], args[2]), null, 2));
       return;
     }
     if (mode === "reconcile") {
@@ -1931,6 +2031,9 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     if (!["inspect", "pay"].includes(mode)) throw new Error("Use discover, preview, inspect, prepare, pay, or poll.");
+    const recoverable = mode === "pay" && args.at(-1) === "--recoverable";
+    if (recoverable) args.pop();
+    if (args.includes("--recoverable")) throw Error("Use --recoverable only once, last on an eligible HTTP pay command.");
     const { urls, receiptPath, expectedRequestSha256 } = purchaseArgs(mode, args);
     const input = action === "data-qa" ? await readQaRecord(urls) : undefined;
     const endpoint = buildEndpoint(baseUrl, action, input ? [] : urls);
@@ -1942,7 +2045,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     if (action === "gpu-history" && !receiptPath) throw new Error("Dataset purchases require --receipt <file> to retain the archive.");
     if (!process.env.EVM_PRIVATE_KEY) throw new Error("EVM_PRIVATE_KEY is required for pay mode.");
     const receipt = await payForRequest(endpoint, {
-      receiptPath, input, expectedRequestSha256,
+      receiptPath, input, expectedRequestSha256, recoverable,
       privateKey: process.env.EVM_PRIVATE_KEY,
       maxUsdc: process.env.MAX_PAYMENT_USDC || PRODUCTS[action].price,
       network: process.env.PAYMENT_NETWORK || "eip155:8453",

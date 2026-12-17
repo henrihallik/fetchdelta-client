@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.29.1
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.30.0
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.29.1) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.30.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.29.1
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.30.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.29.1
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.30.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -653,7 +653,7 @@ Watch purchases require a new receipt file. It is created with owner-only permis
 
 Do not pay again. Use a new private `--receipt` path for each approved purchase. Both clients reserve it exclusively. Before sending a signed request they sync an `authorization` record with the operation, network, token, parties, atomic amount, validity interval and nonce, but no signature or private key. A confirmed settlement replaces this checkpoint with a receipt that retains the authorization. If a delivery check fails, the receipt also has `deliveryError`; do not use that result. An empty file or `settlement: "unknown"` does not prove a charge or a failure.
 
-Compare `authorization.requestSha256` with the `requestSha256` from your saved unpaid `prepare` output. This distinguishes same-price inputs without writing the URLs or profile into the pending file. The same pinned inputs produce the same hash over HTTP and MCP. Compare amounts and network separately. A digest is not a secret or proof of a transfer; keep it private. Use the nonce to distinguish repeated attempts at the same request.
+Compare `authorization.requestSha256` with the `requestSha256` from your saved unpaid `prepare` output. This distinguishes same-price inputs without writing the URLs or profile into the default pending file. The same pinned inputs produce the same hash over HTTP and MCP. Compare amounts and network separately. A digest is not a secret or proof of a transfer; keep it private. Use the nonce to distinguish repeated attempts at the same request.
 
 With a candidate [eth_getTransactionReceipt](https://docs.base.org/base-chain/api-reference/ethereum-json-rpc-api/eth_getTransactionReceipt) JSON response from a trusted node on the authorized network, compare the two files offline:
 
@@ -664,6 +664,23 @@ npx --no-install fetchdelta reconcile private-receipt.json transaction.json
 This checks the [USDC authorization](https://eips.ethereum.org/EIPS/eip-3009) by payer and nonce, the following transfer by token, parties and amount, and the transaction hash if recorded. It does not contact a node, modify either file, or prove finality or delivery. Verify the network, canonical block hash and finality independently. A missing match or elapsed time alone is not proof of nonpayment. Keep uncertain outcomes unresolved; never authorize an automatic retry. [Report problems](https://github.com/henrihallik/fetchdelta-client/issues) without posting keys, tokens, signatures or receipt files.
 
 To stop a changed request **before** signing, pass the approved `requestSha256` from `fetchdelta prepare` as `--request-sha256 <hash>` at the end of either client's `pay` arguments, alongside `--receipt <file>`. In JavaScript use `expectedRequestSha256`. Both clients compare after any free previews and before opening the receipt. A change to the API origin, operation, input, or pinned edition requires a new review. This compares the request, not the fetched content of an unpinned URL. It does not replace checking the payment terms or authorizing a wallet. Keep the approved hash separate from untrusted input.
+
+### Recover an interrupted delivery
+
+Optional for the **HTTP client on FetchDelta Base** only: `gpu-history`, `gpu-prices`, `gpu-series`, `weather`, `x402-scout` and `x402-market`. Before an authorized purchase, append `--receipt <new-file> --recoverable` to `pay` (last), or pass `receiptPath` and `recoverable: true` to `payForRequest`. This authorizes saving request arguments (including location if used), preview checksums and a fresh 256-bit bearer key in the pending file, and temporarily caching an encrypted copy of the exact result and settlement receipt on the seller. Protect this file like a credential. Never put it in model context, logs, source control or an issue.
+
+After an interruption or a recorded delivery error, use the same private file, **not another pay command**:
+
+```sh
+npx --no-install fetchdelta recover --receipt pending.json --out recovered.json
+npx --no-install fetchdelta audit delivery --receipt recovered.json
+```
+
+`recoverPurchase("pending.json", "recovered.json")` does the same read in JavaScript. No wallet, signature, SDK dependencies or new payment. It ignores `API_BASE_URL` and reads only from the fixed HTTPS origin. It checks the signed transaction, original request, payer and nonce digest, edition and product-specific evidence before writing a new private file. The original file is not changed. The new receipt omits the recovery key. Only the original edition can be recovered, even after it becomes stale.
+
+Recovery is best effort for up to **24 hours from the server saving the receipt**. The client stops before signing if the offer lacks support. The seller reserves space before attempting settlement. Failed reservations do not initiate settlement. A failure during or after settlement can still leave an uncertain payment without a saved result. A missing record is **not proof of nonpayment**. Keep the original file and use [reconcile](#if-the-connection-drops). Expired records cannot be read; encrypted data is purged on later reservations.
+
+For wallet implementers: use the preview-pinned GET with `X-FetchDelta-Recovery: v1` on both the quote and the signed purchase. Require that header on the 402 before signing. Send `Authorization: Bearer fd1_<64 lowercase hex>` **only** on the signed request and on a separate `GET https://fetchdelta.com/api/purchases/recover` with no other credentials, query, payment proof or recovery header. Disable redirects. Never reuse a key. The 200 recovery result returns the original JSON, `Payment-Response` and `X-FetchDelta-Receipt`, with `X-FetchDelta-Recovery: recovered-v1`. The signed `attemptSha256` is SHA-256 of UTF-8 `network:lowercaseFrom:lowercaseNonce` (including both 0x prefixes). This is a seller-specific read capability, not a standard x402 extension or a guarantee of chain finality.
 
 ## JavaScript
 
