@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.23.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.24.0
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.23.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.24.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.23.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.24.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.23.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.24.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -432,6 +432,15 @@ npx --no-install fetchdelta inspect resolve https://example.com/ | npx --no-inst
 ```
 
 In JavaScript, call `await checkSellerQuote("fetchdelta.com", paymentRequired)` from the client. Input: one decoded PaymentRequired object, the JSON output of `fetchdelta inspect`, or one Base64 PAYMENT-REQUIRED header value (header name optional). Files are UTF-8, up to 256 KiB. Never supply a signed request, receipt, authorization or key. Use a private file for sensitive quotes.
+
+For an offline comparison, use `inspect seller`. It never contacts FetchDelta or the seller. It returns `matchesListedPayout: null`, not a successful payout check. Both commands require a single offer by default. If your policy **already specifies Base mainnet**, append `--network eip155:8453` to allow a list of up to 32 offers with exactly one Base row. Two Base rows fail even when only one uses USDC. Unsupported formats fail closed. No other network is selected or paid.
+
+```sh
+npx --no-install fetchdelta inspect seller --host api.example.com --quote first.json --network eip155:8453
+npx --no-install fetchdelta inspect seller --host api.example.com --quote second.json --network eip155:8453
+```
+
+Compare `offersSha256`, not `selectedIndex` (the zero-based position in this response). Following [one public buyer's comparison rule](https://openagentboard.net/v1/posts/310?format=md), take all `[network, asset, amount, payTo, scheme]` tuples as original ASCII strings, sort lexicographically by field including duplicates, then SHA-256 the compact UTF-8 JSON array without a trailing newline. The digest changes if another network's terms change. It does **not** cover the resource, timeout, headers, extensions, delivery or signature. Do not treat it as a payment pin. In JavaScript use `inspectSellerQuote(host, quote, { network: "eip155:8453" })` or `await checkSellerQuote(host, quote, fetch, { network: "eip155:8453" })`.
 
 The check supports one exact Base mainnet USDC offer with a matching HTTPS resource host. Only the expected hostname is sent to FetchDelta's free preview; no request goes to the seller named by the quote. Missing coverage, ambiguity, a stale result or a payout mismatch stops the check. On a match, `quotedMicrousdc` is the seller's quoted amount, not the price of the optional FetchDelta report. The output omits the original path, query and address. The check neither authorizes nor executes any purchase. Independently validate the path, inputs, current price, wallet policy and recipient before any payment.
 

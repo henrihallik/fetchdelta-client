@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.23.0";
+export const CLIENT_VERSION = "0.24.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -242,8 +242,11 @@ async function readQuote(path) {
   return Buffer.concat(chunks);
 }
 
-function sellerQuote(host, input) {
+const atomicAmount = value => typeof value === "string" && /^[1-9][0-9]{0,77}$/.test(value) && BigInt(value) < (1n << 256n);
+
+function sellerQuote(host, input, { network } = {}) {
   if (!isHost(host)) throw new Error("Expected the independent lowercase API hostname.");
+  if (network !== undefined && network !== "eip155:8453") throw new Error("Only Base mainnet (eip155:8453) is supported.");
   let quote = input;
   if (typeof input === "string") {
     try {
@@ -267,21 +270,54 @@ function sellerQuote(host, input) {
       /[\s\\#]/.test(resource) || !URL.canParse(resource) || new URL(resource).hostname !== host) {
     throw new Error("Quote resource does not match the expected HTTPS host. Stop before payment.");
   }
-  const offer = quote.accepts?.[0];
+  const { accepts } = quote;
   if (quote.x402Version !== 2 || ("status" in quote && quote.status !== 402) ||
-      !Array.isArray(quote.accepts) || quote.accepts.length !== 1 ||
-      offer?.scheme !== "exact" || offer.network !== "eip155:8453" ||
+      !Array.isArray(accepts) || !accepts.length || accepts.length > (network ? 32 : 1)) {
+    throw new Error("Expected one offer by default, up to 32 with an explicit Base network in x402 v2. Stop before payment.");
+  }
+  // Count every Base row before checking asset or scheme. Never select by price or order.
+  const candidates = accepts.filter(row => row?.network === "eip155:8453");
+  const [offer] = candidates;
+  if (candidates.length !== 1 || offer.scheme !== "exact" ||
       typeof offer.asset !== "string" || offer.asset.toLowerCase() !== USDC[offer.network] ||
       typeof offer.payTo !== "string" || !/^0x[0-9a-f]{40}$/i.test(offer.payTo) || /^0x0+$/i.test(offer.payTo) ||
-      typeof offer.amount !== "string" || !/^[1-9][0-9]{0,77}$/.test(offer.amount) || BigInt(offer.amount) >= (1n << 256n) ||
+      !atomicAmount(offer.amount) ||
       !Number.isSafeInteger(offer.maxTimeoutSeconds) || offer.maxTimeoutSeconds < 1) {
     throw new Error("Expected one exact Base mainnet USDC offer in an x402 v2 challenge. Stop before payment.");
   }
-  return offer;
+  // XRPL issued currencies can use decimal strings. Hash the original text, never convert or pay these rows.
+  const tuples = Array.from(accepts, row => {
+    const tuple = [row?.network, row?.asset, row?.amount, row?.payTo, row?.scheme];
+    if (!tuple.every(value => typeof value === "string" && /^[!-~]{1,256}$/.test(value)) ||
+        !/^[-a-z0-9]{3,8}:[-_a-zA-Z0-9]{1,32}$/.test(row.network) ||
+        (row.network.startsWith("eip155:") && !/^eip155:[1-9][0-9]*$/.test(row.network)) ||
+        !(atomicAmount(row.amount) || (/^xrpl:[0-9]+$/.test(row.network) &&
+          /^(0|[1-9][0-9]*)\.[0-9]+$/.test(row.amount) && /[1-9]/.test(row.amount))) ||
+        !Number.isSafeInteger(row.maxTimeoutSeconds) || row.maxTimeoutSeconds < 1) {
+      throw new Error("Malformed x402 offer. Stop before payment.");
+    }
+    return tuple;
+  });
+  tuples.sort((a, b) => {
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+    return 0;
+  });
+  const summary = {
+    host, offerCount: accepts.length, selectedIndex: accepts.indexOf(offer),
+    network: offer.network, scheme: offer.scheme, quotedMicrousdc: offer.amount,
+    offersSha256: sha256(JSON.stringify(tuples)),
+  };
+  return { payTo: offer.payTo, summary };
 }
 
-export async function checkSellerQuote(host, input, fetchImpl = fetch) {
-  const { payTo, amount } = sellerQuote(host, input);
+export function inspectSellerQuote(host, input, options) {
+  const { summary } = sellerQuote(host, input, options);
+  return { ...summary, matchesListedPayout: null,
+    note: "Offline offer comparison only. No listing check, authorization, payment or delivery evidence." };
+}
+
+export async function checkSellerQuote(host, input, fetchImpl = fetch, options) {
+  const { payTo, summary } = sellerQuote(host, input, options);
   const data = await previewMarket("https://fetchdelta.com", fetchImpl, { host, payTo });
   const { service, from, until, transfers } = data.selection;
   const end = Date.parse(until);
@@ -295,7 +331,7 @@ export async function checkSellerQuote(host, input, fetchImpl = fetch) {
     throw new Error("Stale or inconsistent seller preview. Stop before payment.");
   }
   return {
-    matchesListedPayout: true, host, service, quotedMicrousdc: amount, from, until, transfers,
+    matchesListedPayout: true, ...summary, service, from, until, transfers,
     optionalReport: { method: "GET", path, usdc: prices["x402-scout"] },
     note: "Listed Base USDC payout only. Not identity, delivery, price approval or verified purchases. No payment made.",
     sources: ["x402-list.com (CC BY 4.0, filtered by FetchDelta)", "ACHIVX Stablecoin Scanner (stablescan.achivx.com)"],
@@ -1424,7 +1460,8 @@ export async function main(argv = process.argv.slice(2)) {
   discover
   preview <url>
   preview market [--service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
-  check seller --host <expected API hostname> --quote <file | -> (unpaid JSON or PAYMENT-REQUIRED, only host sent)
+  inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453]
+    Unpaid JSON or PAYMENT-REQUIRED. Inspect offline; check sends only host to FetchDelta.
   shortlist data-qa --records <directory.json> [--limit 1..10] (T1 only, offline)
   preview|inspect|prepare|pay data-qa (--record <file> | --records <file> --pick <recordSha256>) [--edition <hash>] [--receipt <file> for pay]
   audit data-qa --receipt <file> [--a2a-card <file>] [--mcp-card <file>] (offline)
@@ -1468,13 +1505,17 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       console.log(JSON.stringify(matchPaymentReceipt(await read(action), await read(args[0])), null, 2));
       return;
     }
-    if (mode === "check" && action === "seller") {
-      if (args.length !== 4 || args[0] !== "--host" || args[2] !== "--quote" || !args[3]) {
-        throw new Error("Use check seller --host <expected API hostname> --quote <file>.");
+    if ((mode === "check" || mode === "inspect") && action === "seller") {
+      if (args[0] !== "--host" || args[2] !== "--quote" || !args[3] ||
+          !(args.length === 4 || (args.length === 6 && args[4] === "--network" && args[5] === "eip155:8453"))) {
+        throw new Error("Use inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453].");
       }
       const bytes = await readQuote(args[3]);
       const raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      console.log(JSON.stringify(await checkSellerQuote(args[1], raw), null, 2));
+      const options = { network: args[5] };
+      const summary = mode === "inspect" ? inspectSellerQuote(args[1], raw, options)
+        : await checkSellerQuote(args[1], raw, fetch, options);
+      console.log(JSON.stringify(summary, null, 2));
       return;
     }
     if (mode === "shortlist" && action === "data-qa") {
