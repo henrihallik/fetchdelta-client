@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.29.0";
+export const CLIENT_VERSION = "0.29.1";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -1074,23 +1074,43 @@ function validDailyZone(zone) {
 
 function forecastLocationMatches(data, endpoint) {
   const q = endpoint.searchParams;
-  const station = q.get("station")?.toUpperCase();
-  if (station && station !== data?.station?.id && station !== data?.station?.icao) return false;
-  const zone = q.get("timezone");
-  return zone === null || (validDailyZone(zone) && data?.dailyTimezone === zone);
+  const { station, place } = data ?? {};
+  const zone = q.get("timezone") ?? (q.has("city") ? place?.timezone : "UTC");
+  if (!validDailyZone(zone) || data?.dailyTimezone !== zone || !station?.id ||
+      !Number.isFinite(station.distanceKm) || station.distanceKm < 0 || station.distanceKm > 50) return false;
+  if (q.has("city")) {
+    const country = q.get("country")?.toUpperCase();
+    return place?.matches === 1 && !!place.name && (!country || place.country === (country === "UK" ? "GB" : country));
+  }
+  if (place != null) return false;
+  if (q.has("station")) {
+    const requested = q.get("station").toUpperCase();
+    return station.distanceKm === 0 && (requested === station.id || requested === station.icao);
+  }
+  if (!q.has("lat") || !q.has("lon")) return false;
+  const lat = Number(q.get("lat")), lon = Number(q.get("lon"));
+  const { latitude, longitude } = station;
+  if (![lat, lon, latitude, longitude].every(Number.isFinite) || Math.max(Math.abs(lat), Math.abs(latitude)) > 90 ||
+      Math.max(Math.abs(lon), Math.abs(longitude)) > 180) return false;
+  // The station radius is checked before rounding to tenths of a km.
+  const rad = Math.PI / 180;
+  const a = Math.sin((latitude - lat) * rad / 2) ** 2 +
+    Math.cos(lat * rad) * Math.cos(latitude * rad) * Math.sin((longitude - lon) * rad / 2) ** 2;
+  const km = 12742 * Math.asin(Math.sqrt(Math.min(1, a)));
+  return km <= 50 && Math.abs(station.distanceKm - km) <= 0.050001;
 }
 
-function eventMatchesRequest(data, endpoint) {
+function forecastLimitsMatch(data, endpoint) {
   const q = endpoint.searchParams;
+  const defaults = { durationHours: 2, maxPrecipPct: 25, maxWindKph: 20, minTempC: null, maxTempC: null };
+  if (Object.entries(defaults).some(([k, v]) => data.limits?.[k] !== (q.has(k) ? Number(q.get(k)) : v))) return false;
+  const duration = data.limits.durationHours;
+  if (!Number.isInteger(duration) || duration < 1 || duration > 48) return false;
   const e = data?.event;
   if (!q.has("eventStart")) return e === undefined;
   if (!validEventTime(q.get("eventStart")) || typeof e?.matches !== "boolean") return false;
   const start = Date.parse(q.get("eventStart"));
   const hour = 3600000;
-  const defaults = { durationHours: 2, maxPrecipPct: 25, maxWindKph: 20, minTempC: null, maxTempC: null };
-  if (Object.entries(defaults).some(([k, v]) => data.limits?.[k] !== (q.has(k) ? Number(q.get(k)) : v))) return false;
-  const duration = data.limits.durationHours;
-  if (!Number.isInteger(duration) || duration < 1 || duration > 48) return false;
   const end = start + duration * hour;
   const from = Math.floor(start / hour) * hour;
   const until = Math.ceil(end / hour) * hour;
@@ -1105,8 +1125,8 @@ export function checkWeatherPreview(preview, endpoint) {
     throw new Error("Multiple station matches. Preview the intended DWD station ID from place.choices before payment.");
   }
   if (preview?.place?.matches > 1) throw new Error("Multiple city matches. Preview the intended place.choices entry with --country, US state, coordinates or --station before payment.");
-  if (endpoint && !forecastLocationMatches(preview, endpoint)) throw new Error("Station or daily time zone does not match the request.");
-  if (endpoint && !eventMatchesRequest(preview, endpoint)) throw new Error("Event forecast does not match the request.");
+  if (endpoint && !forecastLocationMatches(preview, endpoint)) throw new Error("Station, location or daily time zone does not match the request.");
+  if (endpoint && !forecastLimitsMatch(preview, endpoint)) throw new Error("Event or forecast limit does not match the request.");
   if (endpoint?.searchParams.get("requireWindow") === "1" && !(preview?.event?.matches ?? preview?.windowCount)) {
     throw new Error("No matching weather window. No payment attempted.");
   }
@@ -1515,7 +1535,7 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   } else if (receipt.previewMarket && !verifyMarket(body, receipt.previewMarket)) {
     deliveryError ||= "Market report does not match the preview";
   } else if (endpoint.pathname === "/api/weather" && (!verifyWeather(body, edition) || !forecastLocationMatches(body, endpoint) ||
-      !eventMatchesRequest(body, endpoint) ||
+      !forecastLimitsMatch(body, endpoint) ||
       (endpoint.searchParams.has("requireWindow") && !(body.event?.matches ?? body.windowCount)))) {
     deliveryError ||= "Forecast does not match the preview";
   } else if (receipt.previewSourceSha256 && !sourceMatches(body, receipt.previewSourceSha256, endpoint.searchParams.get("url"))) {
