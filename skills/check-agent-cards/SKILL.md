@@ -14,7 +14,7 @@ Use one public T1 record. Supply name, protocols.a2a and/or protocols.mcp, optio
 
 Skip a purchase if comparableFields does not list the name, protocol endpoint or profile field you need. comparableSkills counts comparable skills without naming them. A missing field is not evidence of a mismatch.
 
-For an MCP-only record with no advertised server card, a same-origin A2A card explicitly listing that exact endpoint can supply name and skill evidence. It is marked relatedTo: "mcp". This is partial coverage, not an MCP version or protocol check.
+If the transport has no server card, a same-origin /.well-known/mcp.json must declare the exact MCP endpoint before it can supply server evidence. For an MCP-only record a same-origin A2A card explicitly listing that endpoint can also supply name and skill evidence. It is marked relatedTo: "mcp". Without an MCP card this is still partial coverage, not an MCP version or protocol check.
 
 POST https://fetchdelta.com/api/data-qa (MCP: data_qa) with the same record plus top-level edition from the preview, x402 0.10 USDC per record. HEAD or an unsigned empty POST checks terms only. Up to 10 purchases per UTC day. No settlement on a changed pinned edition, no usable cards or exhausted capacity. Partial coverage requires the preview edition. Save the private response. Only if the wallet retained the original proof, the identical proof and input can retrieve a cached receipt within 24 hours of submission. Never sign twice.
 

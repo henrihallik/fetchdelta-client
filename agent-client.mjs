@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.24.1";
+export const CLIENT_VERSION = "0.24.2";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -555,7 +555,9 @@ export function pinQa(body, preview) {
   const skillCount = body.record.skills?.length || 0;
   const sources = preview?.sources;
   if (Array.isArray(sources) && kinds.length === 1 && kinds[0] === "mcp" &&
-      sources.length === 2 && !sources[0]?.sha256 && sources[1]?.relatedTo === "mcp" &&
+      sources.length === 2 && (!sources[0]?.sha256 || (isHash(sources[0].sha256) &&
+        sources[0].url === new URL("/.well-known/mcp.json", body.record.protocols.mcp).href)) &&
+      sources[1]?.relatedTo === "mcp" &&
       isHash(sources[1].sha256) && ["/.well-known/agent-card.json", "/.well-known/agent.json"]
         .some(path => sources[1].url === new URL(path, body.record.protocols.mcp).href)) {
     kinds.push("a2a");

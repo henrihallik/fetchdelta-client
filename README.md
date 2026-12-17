@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.24.1
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.24.2
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.24.1) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.24.2) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.24.1
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.24.2
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.24.1
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.24.2
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -112,7 +112,7 @@ npx --no-install fetchdelta-mcp inspect data-qa --record record.json
 
 These calls cannot pay. The preview shows coverage and remaining capacity, not the paid findings. `prepare` returns the checked JSON body, version pin and a separate x402 quote. Provide at least one endpoint. The only other compared fields are `profile.mcp_server` and `profile.mcp_version`. Only the projected fields are sent. The service reads public card paths, not tools or arbitrary pages. No usable card means no sale. A partial report needs an explicit `--edition` after reviewing the sources. The limit is 10 purchases per UTC day; a preview does not reserve a place.
 
-For MCP-only records with a missing server card, an A2A card on the same origin that explicitly lists the exact endpoint can supply name and skill evidence. This additional source has `relatedTo: "mcp"`. It is still partial coverage: the MCP protocol, server name and version cannot be confirmed by an A2A declaration. Review the sources and supply the edition explicitly to accept partial evidence.
+If the transport lacks a server card, the service also checks the origin's `/.well-known/mcp.json` for the exact MCP endpoint. An A2A card on the same origin explicitly listing the same endpoint can supply name and skill evidence for an MCP-only record. That source has `relatedTo: "mcp"`. An A2A declaration alone cannot confirm the MCP protocol, server name or version. Review the sources and supply the edition explicitly to accept partial evidence.
 
 For other clients use JSON `{record, edition?}` with `POST /api/data-qa/preview`, then send the same record and the returned edition to `POST /api/data-qa`. Use `preview_data_qa` then `data_qa` via MCP. Both FetchDelta buyers pin the preview automatically. In JavaScript pass `{ record }` as the third argument to `preparePurchase`, as the fourth argument to `payMcp`, or as the `input` option to `payForRequest(buildEndpoint(base, "data-qa"), options)`.
 
