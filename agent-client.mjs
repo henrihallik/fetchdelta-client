@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.24.0";
+export const CLIENT_VERSION = "0.24.1";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -975,7 +975,7 @@ export async function previewWeather(endpoint, fetchImpl = fetch) {
 }
 
 export function checkWeatherPreview(preview, endpoint) {
-  if (preview?.place?.matches > 1) throw new Error("Multiple city matches. Preview and specify --country or --station before payment.");
+  if (preview?.place?.matches > 1) throw new Error("Multiple city matches. Preview the intended place.choices entry with --country, US state, coordinates or --station before payment.");
   if (endpoint?.searchParams.get("requireWindow") === "1" && preview?.windowCount === 0) {
     throw new Error("No matching weather window. No payment attempted.");
   }
@@ -1480,6 +1480,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
   preview|inspect|pay weather --city <name> [--country GB] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15]
+  For multiple matches use a covered place.choices previewPath. US cities: --city "City, ST" --country US.
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --minTempC 10 --maxTempC 25 --requireWindow 1 --edition <hash>
   inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
