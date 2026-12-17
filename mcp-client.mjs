@@ -130,7 +130,9 @@ export async function payMcp(client, baseUrl, action, urls, {
     const valid = structured && typeof structured === "object" && !Array.isArray(structured);
     const { access: ignoredAccess, sourceBase64: ignoredSource, ...body } = valid ? structured : {};
     const access = result._meta?.[watchAccessMeta];
-    const receipt = { status: 200, payment, body: { ...body, ...(access ? { access } : {}) } };
+    const receipt = { status: result._meta?.["com.fetchdelta/http-status"] ?? 200,
+      deliveryJws: result._meta?.["com.fetchdelta/receipt"] ?? null, payment,
+      body: { ...body, ...(access ? { access } : {}) } };
     if (params.arguments.includeSource) receipt.body.sourceBase64 = result._meta?.["com.fetchdelta/page-source"];
     if (action === "gpu-history") {
       body.archive = { ...body.archive };
@@ -211,7 +213,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     } else if (mode === "preview" && action === "market") {
       const { payTo, ...input } = marketPreviewArgs(args);
       result = await client.callTool({ name: "preview_market", arguments: input });
-      if (input.host) checkSellerHost(result.structuredContent, input.host, payTo);
+      if (input.host) checkSellerHost(result.structuredContent, input.host, payTo, baseUrl);
     } else if (mode === "preview") {
       result = await client.callTool({ name: "preview_page", arguments: pagePreviewArgs(action, args) });
     } else if (mode === "poll") {

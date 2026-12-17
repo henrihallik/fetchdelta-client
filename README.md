@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.28.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.29.0
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.28.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.29.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.28.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.29.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.28.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.29.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -89,6 +89,64 @@ These commands need no wallet and cannot pay. `discover` reads the API manifest 
 | `data-qa` | 0.10 USDC | One public agent record (JSON) |
 
 Inspect each endpoint for current terms. Both clients use the lower of the product price and `MAX_PAYMENT_USDC`. Even a larger limit cannot raise the catalog price. An agent runner must also enforce its authorized total budget across calls.
+
+## Verify a Delivery
+
+The hosted Worker signs a private delivery receipt for each of the 11 paid
+operations. Try the [synthetic example](https://fetchdelta.com/samples/delivery.json)
+first. There is no transaction, wallet, API key or payment in this example.
+
+```sh
+curl -fsS https://fetchdelta.com/samples/delivery.json -o delivery.json
+npx --no-install fetchdelta audit delivery --receipt delivery.json --sample
+```
+
+After an authorized purchase with either client, audit the **complete private
+file**, not console output. Compare the digest from the approved, unpaid
+`prepare` output. This command works offline, even after the source changes.
+
+```sh
+npx --no-install fetchdelta audit delivery --receipt private.json --request-sha256 "$approved_digest"
+```
+
+An ES256 signature from FetchDelta binds the operation, request digest,
+status, full JSON result hash, edition where present, data timestamps,
+USDC terms, transaction, submission time and settlement acknowledgement.
+This is the seller's statement, not proof of finality, client receipt,
+source authenticity or independent time. Check the transaction separately
+with [reconcile](#if-the-connection-drops). On failure retain the original
+response privately and **do not repurchase**. Older receipts have no such
+proof. The sample is rejected without `--sample` and cannot be used as payment.
+
+**Other x402 wallets:** store `{status, payment, deliveryJws, body}` locally.
+`payment` is the decoded PAYMENT-RESPONSE, `deliveryJws` the X-FetchDelta-Receipt
+header and `body` the complete response JSON. MCP returns these in result
+`_meta["com.fetchdelta/http-status"]`, `_meta["x402/payment-response"]`,
+`_meta["com.fetchdelta/receipt"]` and `structuredContent`. Restore private
+metadata for a watch (`com.fetchdelta/watch-access` to `body.access`),
+source attachment (`com.fetchdelta/page-source` to `body.sourceBase64`) or
+archive (`com.fetchdelta/gpu-archive` to `body.archive.data`). Never send
+these fields to a model or a third-party verifier.
+
+The standalone verifier pins the public [receipt key](https://fetchdelta.com/.well-known/receipt-keys.json).
+It never looks up keys or URLs from untrusted input. The compact JWS
+has type `fetchdelta-receipt+jws`; this is an extra FetchDelta field, not a
+change to x402. `bodySha256` hashes compact UTF-8 JSON with object keys sorted
+recursively by UTF-16 code unit, original array order, and ECMAScript JSON
+string and number serialization. `requestSha256` hashes compact UTF-8 JSON
+of `["GET",url]` or `["POST",url,recordSha256,edition]` for card checks.
+Use the full HTTP endpoint after WHATWG URLSearchParams.sort(), preserving
+the order of repeated targets. Do not send URLs or hashes to external services.
+
+**Before signing:** check source times and the exclusive `settleBefore` UTC
+limit from a free preview. This is not a reservation. A pinned edition
+change, missing required coverage or expired report stops settlement.
+Confirmation can arrive later. For weather the limit is the earlier of
+`forecastStart` and 12 hours from issue. For GPUs it is the earlier of
+14 days from `pricesAsOf` and 4 days from `weeklyAsOf` (midnight UTC).
+Market data expires 36 hours after `asOf`. These limits are not update
+schedules or promises about the age of individual listings. Page and card
+checks run on request; upstream caches can serve older content.
 
 ## Check a Directory Record
 

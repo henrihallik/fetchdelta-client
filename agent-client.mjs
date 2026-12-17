@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.28.0";
+export const CLIENT_VERSION = "0.29.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -226,7 +226,7 @@ export function marketPreviewArgs(args) {
   throw new Error("Use preview market [--service <slug> | --host <lowercase hostname> [--pay-to <Base USDC recipient>]].");
 }
 
-export function checkSellerHost(data, host, payTo) {
+export function checkSellerHost(data, host, payTo, baseUrl = "https://fetchdelta.com") {
   const seller = data?.selection;
   if (!isHost(host) || !isService(seller?.service) || seller.listedHost !== host ||
       typeof seller.observedPayTo !== "string" || !/^0x[0-9a-f]{40}$/.test(seller.observedPayTo) ||
@@ -234,7 +234,7 @@ export function checkSellerHost(data, host, payTo) {
   if (payTo !== undefined && (typeof payTo !== "string" || payTo.toLowerCase() !== seller.observedPayTo)) {
     throw new Error("Base USDC recipient differs from the listed payout. Stop before payment.");
   }
-  const endpoint = buildEndpoint("https://fetchdelta.com", "x402-scout", ["--service", seller.service]);
+  const endpoint = buildEndpoint(baseUrl, "x402-scout", ["--service", seller.service]);
   checkMarketPreview(endpoint, data);
 }
 
@@ -253,7 +253,7 @@ export async function previewMarket(baseUrl, fetchImpl = fetch, service = null) 
   const data = await readJsonResponse(await fetchImpl(url, {
     headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30000),
   }));
-  if (host !== undefined) checkSellerHost(data, host, service.payTo);
+  if (host !== undefined) checkSellerHost(data, host, service.payTo, baseUrl);
   return data;
 }
 
@@ -402,11 +402,33 @@ function matchesGpuWorkload(endpoint, result, rows) {
       (placement !== "single_node" || row.units === 1));
 }
 
+function dataCutoff(path, data) {
+  const hour = 3600000;
+  switch (path) {
+    case "/api/weather": return Math.min(Date.parse(data.forecastStart), Date.parse(data.issuedAt) + 12 * hour);
+    case "/api/x402-scout":
+    case "/api/x402-market": return Date.parse(data.asOf) + 36 * hour;
+    case "/api/gpu-prices":
+    case "/api/gpu-history":
+    case "/api/gpu-series": return Math.min(Date.parse(data.pricesAsOf) + 336 * hour, Date.parse(data.weeklyAsOf) + 96 * hour);
+    default: return null;
+  }
+}
+
+function checkCutoff(endpoint, data) {
+  if (endpoint?.origin !== "https://fetchdelta.com") return;
+  const until = dataCutoff(endpoint.pathname, data);
+  if (!(until > Date.now()) || data.settleBefore !== new Date(until).toISOString()) {
+    throw Error("Stale or inconsistent preview. No payment attempted.");
+  }
+}
+
 export function checkGpuPreview(endpoint, preview) {
   const pinned = endpoint.searchParams.get("edition");
   if (!/^[a-f0-9]{64}$/.test(preview?.edition) || (pinned && pinned !== preview.edition)) {
     throw new Error("Missing or changed GPU edition. Inspect the free preview before paying.");
   }
+  checkCutoff(endpoint, preview);
   if (endpoint.pathname === "/api/gpu-prices" && (preview.comparisonAvailable !== true || !(preview.providers >= 2))) {
     throw new Error("Fewer than two matching GPU providers.");
   }
@@ -1094,6 +1116,7 @@ export function checkWeatherPreview(preview, endpoint) {
     throw new Error("No usable 48-hour weather forecast.");
   }
   if (!endpoint) return;
+  checkCutoff(endpoint, preview);
   const pinned = endpoint.searchParams.get("edition");
   if (pinned && pinned !== preview.edition) throw new Error("Forecast changed. Preview again before paying.");
   const expected = new URL(endpoint);
@@ -1139,6 +1162,7 @@ export function checkMarketPreview(endpoint, preview) {
   const group = category === "All" ? preview?.market : preview?.categories?.find((row) => row.category === category);
   if (!group || !Number.isSafeInteger(group.qualified) || group.qualified < 1) throw new Error("No qualifying services in this category.");
   if (!/^[a-f0-9]{64}$/.test(preview?.edition)) throw new Error("No valid market edition.");
+  checkCutoff(endpoint, preview);
   const pinned = endpoint.searchParams.get("edition");
   if (pinned && pinned !== preview.edition) throw new Error("Edition changed. Inspect the free market preview before paying.");
   const scout = endpoint.pathname === "/api/x402-scout" && !service;
@@ -1282,6 +1306,73 @@ export function requestSha256(endpoint, qaPin) {
     return sha256(JSON.stringify(["POST", url.href, qaPin.recordSha256, qaPin.edition]));
   }
   return sha256(JSON.stringify(["GET", url.href]));
+}
+
+const receiptKey = Object.freeze({
+  kty: "EC", crv: "P-256", x: "wdoDj0qchl7Zn-jpNJDCHLzGErz2q568OYOyeXeJazQ", y: "T_SNFj9rNdXn9UF6ZLaYA_VtUZ5rxco0rLZk11d8I0s",
+});
+
+// Independent of object insertion order, including private MCP attachments
+// restored to the JSON body before the receipt file was written.
+function sortedJson(value) {
+  if (!value || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(sortedJson).join(",") + "]";
+  return "{" + Object.keys(value).sort().map(k => JSON.stringify(k) + ":" + sortedJson(value[k])).join(",") + "}";
+}
+
+// No network calls. The signer is the seller, not the facilitator or the
+// chain. A trusted RPC receipt can be checked separately against the attempt.
+export function auditDelivery(receipt, { sample = false, trustedKey = receiptKey, expectedRequestSha256 } = {}) {
+  const invalid = () => { throw Error("Delivery receipt did not verify. Keep the original file. Do not repurchase."); };
+  const { deliveryJws, body, payment, status, authorization: a } = receipt || {};
+  const { crv, kty, x, y } = trustedKey;
+  const kid = createHash("sha256").update(JSON.stringify({ crv, kty, x, y })).digest("base64url");
+  if (typeof deliveryJws !== "string" || deliveryJws.length > 3072 || crv !== "P-256" || kty !== "EC" ||
+      !body || typeof body !== "object" || Array.isArray(body) || receipt.deliveryError) invalid();
+  const [header, payload, sig] = deliveryJws.split(".");
+  const encode = v => Buffer.from(JSON.stringify(v)).toString("base64url");
+  const signature = Buffer.from(sig ?? "", "base64url");
+  const input = header + "." + payload;
+  if (header !== encode({ alg: "ES256", typ: "fetchdelta-receipt+jws", kid }) ||
+      signature.length !== 64 || deliveryJws !== input + "." + signature.toString("base64url") ||
+      !verify("sha256", Buffer.from(input), {
+        key: createPublicKey({ format: "jwk", key: { crv, kty, x, y } }), dsaEncoding: "ieee-p1363",
+      }, signature)) invalid();
+  const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+  const { iss, v, method, path, requestSha256: request, network, asset, amount, payTo,
+    asOf, edition, bodySha256, settleBefore, submittedAt, settledAt, transaction } = claims;
+  const product = Object.values(PRODUCTS).find(p => p.path === path);
+  const main = trustedKey === receiptKey;
+  const until = dataCutoff(path, body);
+  if (payload !== encode(claims) || v !== 1 || !product || method !== (product.method || "GET") ||
+      (main && (iss !== "https://fetchdelta.com" || network !== "eip155:8453")) ||
+      !paymentPolicy(product.price, network)(2, [{ scheme: "exact", network, asset, amount, payTo }]).length ||
+      !isHash(request) || (expectedRequestSha256 !== undefined && request !== expectedRequestSha256) ||
+      (method === "POST" && request !== requestSha256(new URL(path, iss), body)) ||
+      !Array.isArray(asOf) || !asOf.length || !asOf.every(t => typeof t === "string" && Number.isFinite(Date.parse(t))) ||
+      (until === null ? settleBefore !== null : !Number.isFinite(until) || settleBefore !== new Date(until).toISOString()) ||
+      status !== claims.status || !(status === 200 || status === 202 && path === "/api/page-watch-30d") ||
+      edition !== (body.edition ?? null) || (edition !== null && !isHash(edition)) ||
+      bodySha256 !== sha256(sortedJson(body))) invalid();
+  if (sample) {
+    if (claims.sample !== true || receipt.synthetic !== true || payment || a ||
+        transaction !== undefined || submittedAt !== undefined || settledAt !== undefined) invalid();
+  } else {
+    if (receipt.synthetic || claims.sample !== undefined || !payment || payment.success !== true ||
+        typeof transaction !== "string" || !/^0x[0-9a-f]{64}$/.test(transaction) ||
+        typeof payment.transaction !== "string" || transaction !== payment.transaction.toLowerCase() ||
+        payment.network !== network || !Number.isFinite(Date.parse(settledAt)) || !Number.isFinite(Date.parse(submittedAt)) ||
+        new Date(submittedAt).toISOString() !== submittedAt || submittedAt > settledAt ||
+        (settleBefore && submittedAt >= settleBefore) ||
+        new Date(settledAt).toISOString() !== settledAt ||
+        (payment.amount !== undefined && payment.amount !== amount) ||
+        (a !== undefined && (!a || a.network !== network || a.operation !== path || a.requestSha256 !== request ||
+          a.value !== amount || a.to?.toLowerCase() !== payTo || a.asset?.toLowerCase() !== asset ||
+          (payment.payer && a.from?.toLowerCase() !== payment.payer.toLowerCase())))) invalid();
+  }
+  return { signatureValid: true, sellerStatement: true, sample, method, path, network, amount, asset, payTo,
+    status, asOf, settleBefore, edition, requestSha256: request, requestCompared: expectedRequestSha256 !== undefined,
+    bodySha256, ...(!sample && { transaction, submittedAt, settledAt }), finalityChecked: false, kid };
 }
 
 // Check the fully pinned request, after free previews but before the wallet
@@ -1458,6 +1549,12 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
     try { auditPageObservation(body, endpoint.searchParams.get("url")); }
     catch { deliveryError = "Missing or invalid signed page observation"; }
   }
+  if (!deliveryError && endpoint.origin === "https://fetchdelta.com" && "deliveryJws" in receipt) {
+    try {
+      auditDelivery({ ...receipt, authorization: file?.authorization },
+        { expectedRequestSha256: requestSha256(endpoint, qaPin) });
+    } catch { deliveryError = "Missing or invalid signed delivery receipt"; }
+  }
   if (expectedComparison && endpoint.pathname.startsWith("/api/gpu-")) {
     if (endpoint.pathname === "/api/gpu-series") receipt.previewSeriesSha256 = expectedComparison;
     else receipt.previewComparisonSha256 = expectedComparison;
@@ -1555,7 +1652,8 @@ export async function payForRequest(endpoint, {
     }
     if (!response.ok && !payment?.success) return await readJsonResponse(response);
     const body = await response.json().catch(() => null);
-    return await finishPurchase(endpoint, { status: response.status, payment, body }, file,
+    const deliveryJws = response.headers.get("X-FetchDelta-Receipt");
+    return await finishPurchase(endpoint, { status: response.status, payment, body, deliveryJws }, file,
       response.ok ? undefined : "Delivery returned HTTP " + response.status, expectedComparison, qaPin);
   } finally {
     await file?.close();
@@ -1590,6 +1688,7 @@ export async function main(argv = process.argv.slice(2)) {
   shortlist data-qa --records <directory.json> [--limit 1..10] (T1 only, offline)
   preview|inspect|prepare|pay data-qa (--record <file> | --records <file> --pick <recordSha256>) [--edition <hash>] [--receipt <file> for pay]
   audit data-qa --receipt <file> [--a2a-card <file>] [--mcp-card <file>] (offline)
+  audit delivery --receipt <file> [--request-sha256 <hash from prepare>] [--sample] (offline)
   audit seller --receipt <file> (offline)
   audit market --receipt <file> (offline, full report or category scout)
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
@@ -1651,6 +1750,16 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (mode === "audit" && action === "delivery") {
+      const usage = "Use audit delivery --receipt <file> [--request-sha256 <hash>] [--sample].";
+      if (args[0] !== "--receipt" || !args[1]) throw Error(usage);
+      const sample = args.at(-1) === "--sample";
+      const extra = args.slice(2, sample ? -1 : undefined);
+      if (extra.length && (extra.length !== 2 || extra[0] !== "--request-sha256" || !isHash(extra[1]))) throw Error(usage);
+      const receipt = JSON.parse(await readFile(args[1], "utf8"));
+      console.log(JSON.stringify(auditDelivery(receipt, { sample, expectedRequestSha256: extra[1] }), null, 2));
+      return;
+    }
     if (mode === "audit" && action === "data-qa") {
       const usage = "Use audit data-qa --receipt <file> [--a2a-card <file>] [--mcp-card <file>].";
       if (!args[1] || args.length > 6 || args.length % 2 || args[0] !== "--receipt") throw new Error(usage);
