@@ -176,7 +176,7 @@ export async function main(argv = process.argv.slice(2)) {
   unpack <receipt-file> <new-json-file> (offline)
   For US states use --city "City, ST" --country US. Resolve multiple matches with place.choices before paying.
   preview|inspect|pay weather --city <name> [--country GB] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--edition <hash>]
-  Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --minTempC 10 --maxTempC 25
+  Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --timezone Europe/Tallinn --eventStart <ISO-minute-with-Z-or-offset> --minTempC 10 --maxTempC 25
   inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]

@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.27.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.28.0
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.27.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.28.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.27.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.28.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.27.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.28.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -497,7 +497,7 @@ Both clients pin the preview automatically before paying. Supply `--edition` to 
 
 The city index also accepts selected local spellings. Compare [Seoul in Korean](https://fetchdelta.com/api/weather/preview?city=%EC%84%9C%EC%9A%B8&country=KR) and [Seoul in English](https://fetchdelta.com/api/weather/preview?city=Seoul&country=KR) for free. Use ordinary Unicode text in the CLI or MCP and encode query parameters once in HTTP. Check the returned city, country and time zone, especially with alternate spellings. Try the English name or coordinates if no match is available.
 
-The [free current-hour forecast](https://fetchdelta.com/api/weather/preview?city=Tallinn) includes issue time, station, distance and coverage. Use `--city "New York" --country US`, `--lat 59.44 --lon 24.75` or `--station EETN` with either CLI. The city index covers selected cities and capitals. A city may include an English country name after a comma or a US state in the form `City, ST, US`. For ambiguous matches, preview returns `place.choices` without a forecast or offer. Both clients stop before signing. Select the intended covered `previewPath` on the same origin. It keeps your limits. A nearby station does not guarantee a current forecast. Coordinate choices use UTC days. Confirm the location before authorizing a purchase.
+The [free current-hour forecast](https://fetchdelta.com/api/weather/preview?city=Tallinn) includes issue time, station, distance and coverage. Use `--city "New York" --country US`, `--lat 59.44 --lon 24.75` or `--station EETN` with either CLI. The city index covers selected cities and capitals. A city may include an English country name after a comma or a US state in the form `City, ST, US`. For ambiguous matches, preview returns `place.choices` without a forecast or offer. Both clients stop before signing. Select the intended covered `previewPath` on the same origin. It keeps your limits. A nearby station does not guarantee a current forecast. Station and coordinate inputs default to UTC days. A city choice may include its own time zone. Confirm the location before authorizing a purchase.
 
 For example, with explicit budget authorization: `fetchdelta pay weather --city Tallinn --durationHours 3 --maxPrecipPct 20 --maxWindKph 15 --minTempC 5`. This purchases the next 48 full UTC hours plus every contiguous interval meeting all limits for at least three hours. `--maxTempC` is optional. Defaults: two hours, at most 25% hourly precipitation probability and 20 km/h wind, no temperature limits. A forecast may have no matching windows. Hourly probabilities do not describe the probability across an entire window.
 
@@ -508,7 +508,16 @@ Check `remainingHoursToday`, `firstDate`, `lastDate` and `dailyTimezone` for fre
 - `remainingToday`: only the full hours still to come today, or null if none. Not a full-day high or low.
 - `daily`: the next seven dates, each with extrema of hourly forecasts, first UTC times of those extrema (`minTempAt`, `maxTempAt`), peak gust, precipitation total and the longest matching interval (first on ties, otherwise null). The same fields describe the partial day.
 
-Each hour is assigned by its start in the city's time zone, or UTC for stations and coordinates. Dates around a clock change may have 23 or 25 hours. `maxHourlyPrecipPct` is not a daily probability. Incomplete amounts or gusts result in null, not zero. Each hour includes a plain-language condition when known, reduced pressure in hPa and estimated relative humidity over water when supported by the forecast temperature and dew point.
+For a particular station's local day, set the same `timezone` on both calls. [Free airport preview](https://fetchdelta.com/api/weather/preview?station=EETN&timezone=Europe%2FTallinn):
+
+```sh
+npx --no-install fetchdelta preview weather --station EETN --timezone Europe/Tallinn
+npx --no-install fetchdelta prepare weather --station EETN --timezone Europe/Tallinn
+```
+
+With duplicate ICAO codes, `place.kind` is `station`. Choose the intended DWD station ID from `place.choices` and preview that station before authorizing a payment. There is no offer for an ambiguous station. The optional time zone must be UTC or a supported IANA area/location. Confirm `dailyTimezone`; it changes daily grouping, not UTC timestamps or the requested event. It does not assert that a station belongs to that zone.
+
+Each hour is assigned by its start in the selected zone, by default the city's time zone or UTC for stations and coordinates. Dates around a clock change may have 23 or 25 hours. `maxHourlyPrecipPct` is not a daily probability. Incomplete amounts or gusts result in null, not zero. Each hour includes a plain-language condition when known, reduced pressure in hPa and estimated relative humidity over water when supported by the forecast temperature and dew point.
 
 ## Market Benchmarks
 
