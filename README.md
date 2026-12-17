@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.26.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.27.0
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.26.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.27.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.26.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.27.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.26.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.27.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -246,6 +246,58 @@ The CLI checks its length and SHA-256 against the signed observation.
 This is not a trusted timestamp or a signature from the upstream publisher.
 Headers, content type and JSON shape are not signed. Never execute the file.
 
+## Independent Timestamps
+
+`audit page` returns `observationSha256` after verification: SHA-256 of the
+exact compact `observationJws` (ASCII, no newline). This covers the signature
+and its claims, not the private receipt or just the source. The client
+neither runs OpenSSL nor contacts any timestamp service.
+
+The [synthetic example above](#verify-a-signed-page-observation) has a separate
+[RFC 3161 reply](https://fetchdelta.com/samples/page-observation.tsr.b64)
+from FreeTSA. With the installed client and OpenSSL 3 or 4 (not LibreSSL),
+run in a new private directory. Check the [independently published CA
+hash](https://www.freetsa.org/index_en.php) before trusting the PEM. The
+pin below is its SHA-256 in base64. Do not install this CA system-wide.
+
+```sh
+set -euC
+umask 077
+curl -fsS https://fetchdelta.com/samples/page-observation.json > sample.json
+curl -fsS https://fetchdelta.com/samples/page-source.txt > source.txt
+curl -fsS https://fetchdelta.com/samples/page-observation.tsr.b64 > reply.b64
+curl -fsS https://www.freetsa.org/files/cacert.pem > cacert.pem
+node -e 'const ca=require("node:fs").readFileSync("cacert.pem"); if(require("node:crypto").createHash("sha256").update(ca).digest("base64")!=="IVG2ETf/qGv2ZGkbpn59oLGfmMdY49Io1djr8n4ERDg=") process.exit(1)'
+npx --no-install fetchdelta audit page --receipt sample.json --url https://example.com/ --source source.txt --sample > sample-audit.json
+imprint=$(node -p 'require("./sample-audit.json").observationSha256')
+openssl base64 -d -in reply.b64 -out reply.tsr
+openssl ts -verify -CAfile cacert.pem -in reply.tsr -digest "$imprint"
+openssl ts -reply -in reply.tsr -text
+```
+
+Expect `Verification: OK` and 2026-12-17 21:33:21.221 UTC. Under the
+issuer's trust and clock assumptions the signed **example** existed by
+that time. This does not independently verify the fetch time, page truth,
+publisher or payment. Never use this reply for a real read.
+
+For a real receipt omit `--sample` and get a **new** imprint from that
+audit. If a separate timestamp is required, use an approved authority.
+Only with explicit permission to share the digest and requester IP, the
+[FreeTSA policy](https://www.freetsa.org/freetsa.html) allows this example
+flow (at most one request per second per IP). Use the checked CA above,
+never upload the receipt, URL, source or signature. Retain the query and
+reply; verify both the original nonce and the audited digest. A failure
+does not require another purchase.
+
+```sh
+npx --no-install fetchdelta audit page --receipt read.json --url "$url" > read-audit.json
+imprint=$(node -p 'require("./read-audit.json").observationSha256')
+openssl ts -query -sha256 -digest "$imprint" -cert -out read.tsq
+curl -fsS -H 'Content-Type: application/timestamp-query' --data-binary @read.tsq https://freetsa.org/tsr > read.tsr
+openssl ts -verify -CAfile cacert.pem -in read.tsr -queryfile read.tsq
+openssl ts -verify -CAfile cacert.pem -in read.tsr -digest "$imprint"
+```
+
 ## Extract HTML Tables
 
 The [free sample](https://fetchdelta.com/api/resolve/preview?url=https%3A%2F%2Fdevelopers.cloudflare.com%2Fworkers-ai%2Fplatform%2Fpricing%2F) includes table and row counts, a few sample rows, a truncation flag and a digest. A table sample shows at most eight columns. Use the same public URL for the preview and quote:
@@ -291,6 +343,12 @@ Equivalent JS: `comparePricing(receipt)`. For checked indexes, this returns pric
 Run `npx --no-install fetchdelta audit pricing-snapshot --receipt <file>` offline on a pricing receipt saved with either buyer. It reports `tablesChecked` per source. It checks consistency with the saved evidence, not the current site, authenticity, completeness of truncated data or settlement. If a check fails, keep the receipt; do not pay again.
 
 ## Existing x402 Clients
+
+For Bazaar clients, list the seller's [HTTP resources](https://fetchdelta.com/discovery/resources)
+or [search by task](https://fetchdelta.com/discovery/search?query=gpu%20rental%20prices).
+For example, use `bazaarSource("https://fetchdelta.com")` with
+`@vapi-network/sources@0.22.1`. Discovery is free, self-reported and
+read-only. FetchDelta is not a facilitator. Check the live quote separately.
 
 No installation is required to read the [catalog](https://fetchdelta.com/.well-known/x402-catalog.json) or [OpenAPI](https://fetchdelta.com/openapi.json). Free previews include relative GET paths: `purchases[].path` (GPU), `offers[].path` (x402 benchmarks), or `offer.path` (weather). Resolve only on `https://fetchdelta.com`. Verify the path, inputs, edition where applicable, recipient and price against the live challenge and your budget. A plain HEAD returns the same `PAYMENT-REQUIRED` header as an unpaid GET without buying anything.
 

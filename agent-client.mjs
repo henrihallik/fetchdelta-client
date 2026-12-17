@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.26.0";
+export const CLIENT_VERSION = "0.27.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -754,7 +754,10 @@ export function auditPageObservation(page, expectedUrl, { source, sample = false
       !verify("sha256", Buffer.from(input), {
         key: createPublicKey({ format: "jwk", key: { crv, kty, x, y } }), dsaEncoding: "ieee-p1363",
       }, signature)) invalid();
-  return { signatureValid: true, sourceCompared: source !== undefined || bundled,
+  // An RFC 3161 message imprint must cover the exact signed observation,
+  // not the receipt (private fields) or just the unsigned source hash.
+  return { signatureValid: true, observationSha256: sha256(page.observationJws),
+    sourceCompared: source !== undefined || bundled,
     ...(bundled && { bundledSourceVerified: true }), kid, ...claims };
 }
 
@@ -1572,6 +1575,7 @@ export async function main(argv = process.argv.slice(2)) {
   audit tables --receipt <pinned-resolve-receipt> (offline)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
   audit page --receipt <file> --url <requested-url> [--source <original-bytes> | --extract-source <new-file>] [--sample] (offline)
+    observationSha256 covers the compact signed JWS, with no trailing newline. No timestamp request is sent.
   inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
   inspect|pay gpu-prices [same options] [--edition <hash>]
