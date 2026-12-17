@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.25.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.26.0
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.25.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.26.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.25.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.26.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.25.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.26.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -420,11 +420,20 @@ The last command runs offline. Both commands involving files create new owner-on
 
 ## Weather Windows
 
-For scheduling, [preview with a match required](https://fetchdelta.com/api/weather/preview?city=Tallinn&durationHours=3&requireWindow=1). `windowCount` is the number of contiguous qualifying runs within the next 48 full hours. Stop for free if the count is enough. With `requireWindow=1`, zero matches suppress the offer and prevent settlement (422). Omit the guard for a full forecast regardless of matches.
+For scheduling, [preview with a match required](https://fetchdelta.com/api/weather/preview?city=Tallinn&durationHours=3&requireWindow=1). `windowCount` is the number of contiguous qualifying runs within the next 48 full hours. Stop for free if the count is enough. Without `eventStart`, `requireWindow=1` and zero matches suppress the offer and prevent settlement (422). Omit the guard for a full forecast regardless of matches.
 
 ```sh
 npx --no-install fetchdelta preview weather --city Tallinn --durationHours 3 --requireWindow 1
 ```
+
+For a fixed event, set `eventStart` to an ISO date and minute with Z or explicit offset. Encode + as %2B in an HTTP query. `durationHours` is the event length (1-48, default 2). The entire event must fit within 168 hours from `forecastStart`, the next whole UTC hour. Use the same values with HTTP, MCP or an A2A data part.
+
+```sh
+START=$(node -p "new Date(Date.now() + 72 * 3600000).toISOString().slice(0, 16) + 'Z'")
+npx --no-install fetchdelta preview weather --city Tallinn --eventStart "$START" --durationHours 3 --requireWindow 1
+```
+
+Check `event.matches` for free. With an event, `requireWindow=1` requires **every hour overlapping that event** to meet all thresholds, even if the separate 48-hour `windowCount` is positive. Paid `event.hourly` rows include individual matches. The event is start-inclusive, end-exclusive. A 13:30-15:30 UTC event checks three full hours, 13:00-16:00 UTC. Interpret `event.totalPrecipMm`, temperatures and peak wind over `coveredFrom` to `coveredUntil`, not partial hours. `maxHourlyPrecipPct` is not a probability for the entire event.
 
 Both clients pin the preview automatically before paying. Supply `--edition` to require an earlier preview. A change to the forecast, limits or hour boundary stops the purchase (409). The edition is the SHA-256 of the UTF-8 bytes of `JSON.stringify` on the paid result without `edition`, in wire order without a newline. Verify against the original preview with `verifyWeather(body, preview.edition)`. The digest checks consistency, not forecast accuracy.
 

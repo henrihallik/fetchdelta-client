@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.25.0";
+export const CLIENT_VERSION = "0.26.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -63,13 +63,14 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     return endpoint;
   }
   if (action === "weather") {
-    const allowed = ["city", "country", "lat", "lon", "station", "maxPrecipPct", "maxWindKph", "minTempC", "maxTempC", "durationHours", "requireWindow", "edition"];
+    const allowed = ["city", "country", "lat", "lon", "station", "maxPrecipPct", "maxWindKph", "minTempC", "maxTempC", "durationHours", "eventStart", "requireWindow", "edition"];
     if (!Array.isArray(urls) || urls.length % 2) throw new Error("Weather requires named options.");
     const q = endpoint.searchParams;
     for (let i = 0; i < urls.length; i += 2) {
       const key = urls[i].slice(2);
       if (!urls[i].startsWith("--") || !allowed.includes(key) || q.has(key) || !String(urls[i + 1]).trim() ||
-          (key === "edition" && !isHash(urls[i + 1])) || (key === "requireWindow" && String(urls[i + 1]) !== "1")) {
+          (key === "edition" && !isHash(urls[i + 1])) || (key === "requireWindow" && String(urls[i + 1]) !== "1") ||
+          (key === "eventStart" && !validEventTime(urls[i + 1]))) {
         throw new Error("Invalid or repeated weather option.");
       }
       q.set(key, urls[i + 1]);
@@ -1028,9 +1029,37 @@ export async function previewWeather(endpoint, fetchImpl = fetch) {
   }));
 }
 
+function validEventTime(value) {
+  return typeof value === "string" &&
+    /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d(?::00(?:\.000)?)?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/.test(value) &&
+    !value.endsWith("-00:00") && Number.isFinite(Date.parse(value)) &&
+    new Date(value.slice(0, 10)).toISOString().slice(0, 10) === value.slice(0, 10);
+}
+
+function eventMatchesRequest(data, endpoint) {
+  const q = endpoint.searchParams;
+  const e = data?.event;
+  if (!q.has("eventStart")) return e === undefined;
+  if (!validEventTime(q.get("eventStart")) || typeof e?.matches !== "boolean") return false;
+  const start = Date.parse(q.get("eventStart"));
+  const hour = 3600000;
+  const defaults = { durationHours: 2, maxPrecipPct: 25, maxWindKph: 20, minTempC: null, maxTempC: null };
+  if (Object.entries(defaults).some(([k, v]) => data.limits?.[k] !== (q.has(k) ? Number(q.get(k)) : v))) return false;
+  const duration = data.limits.durationHours;
+  if (!Number.isInteger(duration) || duration < 1 || duration > 48) return false;
+  const end = start + duration * hour;
+  const from = Math.floor(start / hour) * hour;
+  const until = Math.ceil(end / hour) * hour;
+  const first = Date.parse(data.forecastStart);
+  return from >= first && until <= first + 168 * hour && e.hours === (until - from) / hour &&
+    e.start === new Date(start).toISOString() && e.end === new Date(end).toISOString() &&
+    e.coveredFrom === new Date(from).toISOString() && e.coveredUntil === new Date(until).toISOString();
+}
+
 export function checkWeatherPreview(preview, endpoint) {
   if (preview?.place?.matches > 1) throw new Error("Multiple city matches. Preview the intended place.choices entry with --country, US state, coordinates or --station before payment.");
-  if (endpoint?.searchParams.get("requireWindow") === "1" && preview?.windowCount === 0) {
+  if (endpoint && !eventMatchesRequest(preview, endpoint)) throw new Error("Event forecast does not match the request.");
+  if (endpoint?.searchParams.get("requireWindow") === "1" && !(preview?.event?.matches ?? preview?.windowCount)) {
     throw new Error("No matching weather window. No payment attempted.");
   }
   if (!preview?.station?.id || !Number.isFinite(preview.station.distanceKm) || preview.station.distanceKm > 50 ||
@@ -1054,6 +1083,17 @@ export function checkWeatherPreview(preview, endpoint) {
 export function verifyWeather(body, expected) {
   if (!isHash(expected) || body?.edition !== expected) return false;
   const { edition, ...data } = body;
+  if (data.event !== undefined) {
+    const e = data.event;
+    const limits = data.limits;
+    if (!limits || !Array.isArray(e?.hourly) || e.hourly.length !== e.hours || e.hours < 1 || e.hours > 49 ||
+        !e.hourly.every((h, i) => h && Date.parse(h.end) === Date.parse(e.coveredFrom) + (i + 1) * 3600000 &&
+          [h.precipPct, h.windKph, h.tempC].every(Number.isFinite) &&
+          h.matches === (h.precipPct <= limits.maxPrecipPct && h.windKph <= limits.maxWindKph &&
+            (limits.minTempC === null || h.tempC >= limits.minTempC) &&
+            (limits.maxTempC === null || h.tempC <= limits.maxTempC))) ||
+        e.matches !== e.hourly.every(h => h.matches)) return false;
+  }
   return Array.isArray(data.windows) && data.windowCount === data.windows.length &&
     data.hourly?.length === 48 && data.daily?.length === 7 && sha256(JSON.stringify(data)) === edition;
 }
@@ -1357,8 +1397,8 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
     deliveryError ||= "Seller report does not match the preview";
   } else if (receipt.previewMarket && !verifyMarket(body, receipt.previewMarket)) {
     deliveryError ||= "Market report does not match the preview";
-  } else if (endpoint.pathname === "/api/weather" && (!verifyWeather(body, edition) ||
-      (endpoint.searchParams.has("requireWindow") && !body.windowCount))) {
+  } else if (endpoint.pathname === "/api/weather" && (!verifyWeather(body, edition) || !eventMatchesRequest(body, endpoint) ||
+      (endpoint.searchParams.has("requireWindow") && !(body.event?.matches ?? body.windowCount)))) {
     deliveryError ||= "Forecast does not match the preview";
   } else if (receipt.previewSourceSha256 && !sourceMatches(body, receipt.previewSourceSha256, endpoint.searchParams.get("url"))) {
     deliveryError ||= "Source does not match the preview";
@@ -1538,7 +1578,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
-  preview|inspect|pay weather --city <name> [--country GB] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15]
+  preview|inspect|pay weather --city <name> [--country GB] [--eventStart <ISO-minute-with-Z-or-offset>] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1]
   For multiple matches use a covered place.choices previewPath. US cities: --city "City, ST" --country US.
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --minTempC 10 --maxTempC 25 --requireWindow 1 --edition <hash>
   inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]
