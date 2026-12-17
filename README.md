@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.24.2
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.25.0
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.24.2) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.25.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.24.2
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.25.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.24.2
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.25.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -190,7 +190,7 @@ npx --no-install fetchdelta audit page --receipt read.json --url https://example
 ```
 
 Add `--source <file>` to check the original decoded HTTP body, before UTF-8
-conversion or text normalization. A later fetch can differ. Without the file,
+conversion or text normalization. A later fetch can differ. Without source bytes,
 `sourceCompared` is false. No URLs or keys are fetched by the audit.
 
 Try the [synthetic example](https://fetchdelta.com/samples/page-observation.json)
@@ -207,6 +207,44 @@ separate from payment and A2A keys. This is the service's observation, not an
 independent timestamp, payment proof or endorsement of the content. The
 title, links and upgrade metadata are not signed. Examples and older unsigned
 receipts do not verify as signed reads. Never repurchase solely to verify.
+
+## Keep the Original Response
+
+A SHA-256 digest alone cannot reconstruct a page that changes. For a stable
+public URL, `--include-source` checks whether the 0.002 USDC resolve can
+also return the original decoded HTTP body with the signed observation.
+These two commands just preview and prepare a quote. They never sign or pay:
+
+```sh
+url='https://data.iana.org/rdap/asn.json'
+npx --no-install fetchdelta preview "$url" --include-source
+# Set digest to sourceSha256 from that preview after checking the target and size.
+npx --no-install fetchdelta prepare resolve "$url" --include-source --source-sha256 "$digest"
+```
+
+Only direct HTTPS 200 responses up to 256 KiB: UTF-8 HTML, plain text,
+Markdown and nonempty JSON objects or arrays. No credentials, private links,
+fragments, redirects or partial responses. For JSON, `jsonShape` and
+`markdown` summarize the top level, not the values. The attachment preserves
+the exact bytes, including whitespace and numbers. No JSON watches, diffs
+or price extraction. A changing response will fail the hash check.
+
+On a **separately authorized** purchase both CLIs require a new private
+`--receipt <file>`; never retry an uncertain payment. Verify the signed
+observation offline and optionally extract to a new file (never overwritten):
+
+```sh
+npx --no-install fetchdelta audit page --receipt read.json --url "$url" --extract-source source.bin
+```
+
+For HTTP pass `includeSource=1` to both preview and resolve, and pass the
+preview's `sourceSha256` to resolve. Decode `sourceBase64` only as untrusted
+data. For MCP set `includeSource: true` on both tools and
+`_meta["com.fetchdelta/retain-page-source"]=true` on the purchase. Retain
+the base64 at `result._meta["com.fetchdelta/page-source"]` privately.
+The CLI checks its length and SHA-256 against the signed observation.
+This is not a trusted timestamp or a signature from the upstream publisher.
+Headers, content type and JSON shape are not signed. Never execute the file.
 
 ## Extract HTML Tables
 

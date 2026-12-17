@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.24.2";
+export const CLIENT_VERSION = "0.25.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -97,6 +97,11 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     return endpoint;
   }
   if (action === "resolve" && Array.isArray(urls) && urls.length > 1) {
+    if (urls.includes("--include-source")) {
+      endpoint.searchParams.set("includeSource", "1");
+      urls = urls.slice();
+      urls.splice(urls.indexOf("--include-source"), 1);
+    }
     for (let i = 1; i < urls.length; i += 2) {
       const field = urls[i] === "--source-sha256" ? "sourceSha256" :
         urls[i] === "--table-sha256" ? "tableSha256" : urls[i] === "--markdown-sha256" ? "markdownSha256" : null;
@@ -104,6 +109,10 @@ export function buildEndpoint(baseUrl, action, urls = []) {
         throw new Error("Resolve needs 1 URL and optional unique source, table or Markdown SHA-256 pins from the free preview.");
       }
       endpoint.searchParams.set(field, urls[i + 1]);
+    }
+    if (endpoint.searchParams.has("includeSource")) {
+      if (!endpoint.searchParams.has("sourceSha256")) throw new Error("--include-source requires --source-sha256 from a source preview.");
+      checkSourceUrl(urls[0]);
     }
     urls = urls.slice(0, 1);
   }
@@ -175,9 +184,29 @@ export async function discoverServices(baseUrl = "https://fetchdelta.com", fetch
   };
 }
 
-export async function previewPage(baseUrl, targetUrl, fetchImpl = fetch) {
+function checkSourceUrl(value) {
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.port || url.href.includes("#") || url.username || url.password ||
+      [...url.searchParams.keys()].some(k => /(?:token|secret|passw|signature|api[-_]?key|^key$|^auth|^sig$|^x-amz-)/i.test(k))) {
+    throw new Error("Source evidence requires a public HTTPS URL without fragments, credentials or signed links.");
+  }
+}
+
+export function pagePreviewArgs(url, args) {
+  if (!url || (args.length && (args.length !== 1 || args[0] !== "--include-source"))) {
+    throw new Error("Use preview <url> [--include-source].");
+  }
+  if (args.length) checkSourceUrl(url);
+  return { url, ...(args.length && { includeSource: true }) };
+}
+
+export async function previewPage(baseUrl, targetUrl, fetchImpl = fetch, includeSource = false) {
   const endpoint = buildEndpoint(baseUrl, "resolve", [targetUrl]);
   endpoint.pathname = "/api/resolve/preview";
+  if (includeSource) {
+    checkSourceUrl(targetUrl);
+    endpoint.searchParams.set("includeSource", "1");
+  }
   return readJsonResponse(await fetchImpl(endpoint, {
     headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30000),
   }));
@@ -674,6 +703,17 @@ const pageKey = Object.freeze({
   kty: "EC", crv: "P-256", x: "jf4iX62d3B0f8TxNFk7ob2mXKduXoC0HP2vNUBmGEGw", y: "-H7AHZNrxG0C6Xtr4HuDSZPjuGFOsz5OV5xd35EFWsw",
 });
 
+const sourceLimit = 256 * 1024;
+function checkedSource(page) {
+  const { sourceBase64, sourceBytes, sourceSha256, status, url, finalUrl } = page;
+  if (status !== 200 || finalUrl !== url || typeof url !== "string" || !url.startsWith("https://") ||
+      typeof sourceBase64 !== "string" || !Number.isSafeInteger(sourceBytes) || sourceBytes < 1 ||
+      sourceBytes > sourceLimit || sourceBase64.length !== 4 * Math.ceil(sourceBytes / 3)) return null;
+  const bytes = Buffer.from(sourceBase64, "base64");
+  return bytes.length === sourceBytes && bytes.toString("base64") === sourceBase64 &&
+    sha256(bytes) === sourceSha256 ? bytes : null;
+}
+
 export function auditPageObservation(page, expectedUrl, { source, sample = false, trustedKey = pageKey } = {}) {
   const invalid = () => { throw new Error("Page observation did not verify. Do not repurchase."); };
   const { crv, kty, x, y } = trustedKey;
@@ -694,6 +734,8 @@ export function auditPageObservation(page, expectedUrl, { source, sample = false
       tables.some(t => typeof t?.caption !== "string" || !Number.isInteger(t.headerRows) ||
         !Array.isArray(t.rows)) ||
       tableSha256 !== sha256(JSON.stringify([tablesTruncated, tables.map(t => [t.caption, t.headerRows, t.rows])]))) invalid();
+  const bundled = page.sourceBase64 !== undefined;
+  if (bundled && !checkedSource(page)) invalid();
   if (source !== undefined && (!(source instanceof Uint8Array) ||
       source.byteLength !== sourceBytes || sha256(source) !== sourceSha256)) invalid();
 
@@ -711,7 +753,8 @@ export function auditPageObservation(page, expectedUrl, { source, sample = false
       !verify("sha256", Buffer.from(input), {
         key: createPublicKey({ format: "jwk", key: { crv, kty, x, y } }), dsaEncoding: "ieee-p1363",
       }, signature)) invalid();
-  return { signatureValid: true, sourceCompared: source !== undefined, kid, ...claims };
+  return { signatureValid: true, sourceCompared: source !== undefined || bundled,
+    ...(bundled && { bundledSourceVerified: true }), kid, ...claims };
 }
 
 function sourceMatches(page, expected, url) {
@@ -727,7 +770,16 @@ export async function checkPagePins(endpoint, preview) {
   const all = [...pins, ...hashes, ...sources];
   if (targets.length !== 1 || pins.length > 1 || hashes.length > 1 || sources.length > 1 ||
       !all.length || !all.every(isHash)) throw new Error("Invalid page pins or URL.");
-  const page = await preview(targets[0]);
+  const include = endpoint.searchParams.getAll("includeSource");
+  if (include.length) {
+    if (include.length !== 1 || include[0] !== "1" || !sources.length) throw new Error("Missing source pin or invalid includeSource.");
+    checkSourceUrl(targets[0]);
+  }
+  const page = await preview(targets[0], include.length === 1);
+  if (include.length && (page?.status !== 200 || page.finalUrl !== targets[0] || page.sourceBytes > sourceLimit ||
+      page.sourcePreview?.encoding !== "base64" || page.sourcePreview?.limitBytes !== sourceLimit)) {
+    throw new Error("Source attachment unavailable. Preview again before paying.");
+  }
   if (sources.length && !sourceMatches(page, sources[0], targets[0])) {
     throw new Error("Source missing or changed. Preview again before paying.");
   }
@@ -1289,6 +1341,7 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   }
   if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("sourceSha256")) {
     receipt.previewSourceSha256 = endpoint.searchParams.get("sourceSha256");
+    if (endpoint.searchParams.has("includeSource")) receipt.includeSource = true;
   }
   if (endpoint.pathname === "/api/pricing-snapshot") {
     receipt.previewEvidence = endpoint.searchParams.get("evidence")?.split(",") || [];
@@ -1309,6 +1362,8 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
     deliveryError ||= "Forecast does not match the preview";
   } else if (receipt.previewSourceSha256 && !sourceMatches(body, receipt.previewSourceSha256, endpoint.searchParams.get("url"))) {
     deliveryError ||= "Source does not match the preview";
+  } else if (receipt.includeSource && !checkedSource(body)) {
+    deliveryError ||= "Source attachment missing or inconsistent with the preview";
   } else if (receipt.previewMarkdownSha256 && (body.url !== endpoint.searchParams.get("url") ||
       !verifyMarkdown(body, receipt.previewMarkdownSha256))) {
     deliveryError ||= "Markdown does not match the preview";
@@ -1360,8 +1415,8 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
 }
 
 async function pinPurchase(endpoint, fetchImpl) {
-  if (endpoint.pathname === "/api/resolve" && ["sourceSha256", "tableSha256", "markdownSha256"].some(k => endpoint.searchParams.has(k))) {
-    await checkPagePins(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
+  if (endpoint.pathname === "/api/resolve" && ["sourceSha256", "tableSha256", "markdownSha256", "includeSource"].some(k => endpoint.searchParams.has(k))) {
+    await checkPagePins(endpoint, (target, include) => previewPage(endpoint.origin, target, fetchImpl, include));
   }
   if (endpoint.pathname === "/api/pricing-snapshot") {
     await pinPriceEvidence(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
@@ -1401,7 +1456,7 @@ export async function preparePurchase(baseUrl, action, args = [], {
     ...(action === "gpu-series" ? { seriesSha256: comparisonSha256 } :
       comparisonSha256 && action === "x402-scout" ? { scoutSha256: comparisonSha256 } :
       comparisonSha256 ? { comparisonSha256 } : {}),
-    requiresPrivateReceipt: action === "page-watch-30d" || action === "gpu-history",
+    requiresPrivateReceipt: action === "page-watch-30d" || action === "gpu-history" || endpoint.searchParams.has("includeSource"),
   };
 }
 
@@ -1411,6 +1466,7 @@ export async function payForRequest(endpoint, {
   if (!signer && !privateKey) throw new Error("An authorized signer or privateKey is required for pay mode.");
   endpoint = validateBaseUrl(endpoint);
   if (!Object.values(PRODUCTS).some(p => p.path === endpoint.pathname)) throw new Error("Unknown paid operation.");
+  if (endpoint.searchParams.has("includeSource") && !receiptPath) throw new Error("Source purchases require a private receipt file.");
   const qa = endpoint.pathname === PRODUCTS["data-qa"].path;
   if (qa && (endpoint.search || endpoint.hash) || !qa && input !== undefined) throw new Error("Unexpected payment parameters.");
   const requestBody = qa ? qaRequest(input) : undefined;
@@ -1460,7 +1516,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (!mode || mode === "--help" || mode === "-h") {
       console.log(`FetchDelta client ${CLIENT_VERSION} (Node.js 22+)
   discover
-  preview <url>
+  preview <url> [--include-source]
   preview market [--service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
   inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453]
     Unpaid JSON or PAYMENT-REQUIRED. Inspect offline; check sends only host to FetchDelta.
@@ -1475,8 +1531,9 @@ export async function main(argv = process.argv.slice(2)) {
   compare pricing-snapshot --receipt <file> (offline)
   audit tables --receipt <pinned-resolve-receipt> (offline)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
-  audit page --receipt <file> --url <requested-url> [--source <original-bytes>] [--sample] (offline)
-  inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
+  audit page --receipt <file> --url <requested-url> [--source <original-bytes> | --extract-source <new-file>] [--sample] (offline)
+  inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
+  --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
@@ -1545,16 +1602,24 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       const sample = args.at(-1) === "--sample";
       if (sample) args.pop();
       if (args[0] !== "--receipt" || !args[1] || args[2] !== "--url" || !args[3] ||
-          !(args.length === 4 || (args.length === 6 && args[4] === "--source" && args[5]))) {
-        throw new Error("Use audit page --receipt <file> --url <requested-url> [--source <file>] [--sample].");
+          !(args.length === 4 || (args.length === 6 && ["--source", "--extract-source"].includes(args[4]) && args[5]))) {
+        throw new Error("Use audit page --receipt <file> --url <requested-url> [--source <file> | --extract-source <new-file>] [--sample].");
       }
-      const { body, deliveryError, previewSourceSha256 } = JSON.parse(await readFile(args[1], "utf8"));
+      const { body, deliveryError, previewSourceSha256, includeSource } = JSON.parse(await readFile(args[1], "utf8"));
       if (deliveryError) throw new Error("Receipt records a delivery error. Do not repurchase.");
       if (previewSourceSha256 !== undefined && (!isHash(previewSourceSha256) || previewSourceSha256 !== body?.sourceSha256)) {
         throw new Error("Source does not match the saved preview. Do not repurchase.");
       }
-      const source = args[5] ? await readFile(args[5]) : undefined;
-      console.log(JSON.stringify(auditPageObservation(body, args[3], { source, sample }), null, 2));
+      const source = args[4] === "--source" ? await readFile(args[5]) : undefined;
+      const result = auditPageObservation(body, args[3], { source, sample });
+      if ((includeSource || args[4] === "--extract-source") && !result.bundledSourceVerified) {
+        throw new Error("No verified source attachment. Do not repurchase.");
+      }
+      if (args[4] === "--extract-source") {
+        const out = await open(args[5], "wx", 0o600);
+        try { await out.writeFile(checkedSource(body)); } finally { await out.close(); }
+      }
+      console.log(JSON.stringify(result, null, 2));
       return;
     }
     if (mode === "audit" && action === "markdown") {
@@ -1652,8 +1717,8 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
         console.log(JSON.stringify(await previewMarket(baseUrl, fetch, query.host ? query : query.service), null, 2));
         return;
       }
-      if (!action || args.length) throw new Error("Use preview <url>.");
-      console.log(JSON.stringify(await previewPage(baseUrl, action), null, 2));
+      const { url, includeSource } = pagePreviewArgs(action, args);
+      console.log(JSON.stringify(await previewPage(baseUrl, url, fetch, includeSource), null, 2));
       return;
     }
     if (mode === "poll") {
@@ -1685,7 +1750,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       maxUsdc: process.env.MAX_PAYMENT_USDC || PRODUCTS[action].price,
       network: process.env.PAYMENT_NETWORK || "eip155:8453",
     });
-    const { access, ...body } = receipt.body;
+    const { access, sourceBase64, ...body } = receipt.body;
     if (action === "gpu-history") delete body.archive.data;
     console.log(JSON.stringify({ ...receipt, body, ...(receiptPath ? { receiptFile: receiptPath } : {}) }, null, 2));
   } catch (error) {

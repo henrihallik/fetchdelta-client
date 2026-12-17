@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import {
   buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview,
   CLIENT_VERSION, checkRequestPin, checkSellerHost, createBuyer, finishPurchase, marketPreviewArgs, pinPriceEvidence,
-  pinQa, prices, purchaseArgs, qaRequest, readQaRecord, reserveReceipt, unpackGpu,
+  pagePreviewArgs, pinQa, prices, purchaseArgs, qaRequest, readQaRecord, reserveReceipt, unpackGpu,
 } from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
@@ -41,11 +41,13 @@ function callParams(baseUrl, action, urls, retainAccess = false) {
     name: action.replaceAll("-", "_"), arguments: qa ? qaRequest(urls) :
       action.startsWith("x402-") || action.startsWith("gpu-") || action === "weather"
       ? Object.fromEntries(endpoint.searchParams) : { urls: endpoint.searchParams.getAll("url"),
+        ...(endpoint.searchParams.has("includeSource") ? { includeSource: true } : {}),
         ...(endpoint.searchParams.has("sourceSha256") ? { sourceSha256: endpoint.searchParams.get("sourceSha256") } : {}),
         ...(endpoint.searchParams.has("tableSha256") ? { tableSha256: endpoint.searchParams.get("tableSha256") } : {}),
         ...(endpoint.searchParams.has("markdownSha256") ? { markdownSha256: endpoint.searchParams.get("markdownSha256") } : {}) },
     ...(retainAccess ? { _meta: {
       "com.fetchdelta/mcp-discovery": true,
+      ...(endpoint.searchParams.has("includeSource") ? { "com.fetchdelta/retain-page-source": true } : {}),
       ...(action === "gpu-history" ? { "com.fetchdelta/retain-gpu-archive": true } : {}),
       ...(action === "page-watch-30d" ? { "com.fetchdelta/retain-watch-access": true } : {}),
     } } : {}),
@@ -74,6 +76,7 @@ export async function payMcp(client, baseUrl, action, urls, {
     const expected = buildEndpoint(baseUrl, action, action === "data-qa" ? [] : urls);
     let expectedComparison;
     if (action === "gpu-history" && !receiptPath) throw new Error("Dataset purchases require a private receipt file.");
+    if (expected.searchParams.has("includeSource") && !receiptPath) throw new Error("Source purchases require a private receipt file.");
     if (action.startsWith("gpu-")) {
       const preview = await client.callTool({ name: "preview_gpu", arguments: Object.fromEntries(expected.searchParams) });
       if (preview.isError) throw new Error(preview.structuredContent?.error || "GPU preview unavailable.");
@@ -98,7 +101,9 @@ export async function payMcp(client, baseUrl, action, urls, {
         (params.arguments.sourceSha256 || params.arguments.tableSha256 || params.arguments.markdownSha256))) {
       const check = action === "pricing-snapshot" ? pinPriceEvidence : checkPagePins;
       await check(expected, async url => {
-        const preview = await client.callTool({ name: "preview_page", arguments: { url } });
+        const preview = await client.callTool({ name: "preview_page", arguments: {
+          url, ...(params.arguments.includeSource && { includeSource: true }),
+        } });
         if (preview.isError) throw new Error("Page preview unavailable. No payment attempted.");
         return preview.structuredContent;
       });
@@ -123,9 +128,10 @@ export async function payMcp(client, baseUrl, action, urls, {
     const payment = result._meta?.["x402/payment-response"];
     const structured = result.structuredContent;
     const valid = structured && typeof structured === "object" && !Array.isArray(structured);
-    const { access: ignoredAccess, ...body } = valid ? structured : {};
+    const { access: ignoredAccess, sourceBase64: ignoredSource, ...body } = valid ? structured : {};
     const access = result._meta?.[watchAccessMeta];
     const receipt = { status: 200, payment, body: { ...body, ...(access ? { access } : {}) } };
+    if (params.arguments.includeSource) receipt.body.sourceBase64 = result._meta?.["com.fetchdelta/page-source"];
     if (action === "gpu-history") {
       body.archive = { ...body.archive };
       delete body.archive.data;
@@ -160,7 +166,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (!mode || ["--help", "-h"].includes(mode)) {
       console.log(`FetchDelta MCP client ${CLIENT_VERSION} (Node.js 22+)
   tools
-  preview <url>
+  preview <url> [--include-source]
   preview market [--service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
   preview|inspect|pay data-qa (--record <file> | --records <file> --pick <recordSha256>) [--edition <hash>] [--receipt <file> for pay]
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
@@ -174,7 +180,8 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
-  inspect|pay resolve <url> [--source-sha256 <hash>] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
+  inspect|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
+  --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
   pay <action> [same arguments as inspect] [--request-sha256 <hash from fetchdelta prepare>] [--receipt <file>]
   poll <receipt-file>
 
@@ -206,8 +213,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       result = await client.callTool({ name: "preview_market", arguments: input });
       if (input.host) checkSellerHost(result.structuredContent, input.host, payTo);
     } else if (mode === "preview") {
-      if (!action || args.length) throw new Error("Use preview <url>.");
-      result = await client.callTool({ name: "preview_page", arguments: { url: action } });
+      result = await client.callTool({ name: "preview_page", arguments: pagePreviewArgs(action, args) });
     } else if (mode === "poll") {
       if (!action || args.length) throw new Error("Use poll <receipt-file>.");
       result = await pollMcp(client, JSON.parse(await readFile(action, "utf8")), baseUrl);
