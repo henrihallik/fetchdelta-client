@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.22.0";
+export const CLIENT_VERSION = "0.23.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -98,9 +98,10 @@ export function buildEndpoint(baseUrl, action, urls = []) {
   }
   if (action === "resolve" && Array.isArray(urls) && urls.length > 1) {
     for (let i = 1; i < urls.length; i += 2) {
-      const field = urls[i] === "--table-sha256" ? "tableSha256" : urls[i] === "--markdown-sha256" ? "markdownSha256" : null;
+      const field = urls[i] === "--source-sha256" ? "sourceSha256" :
+        urls[i] === "--table-sha256" ? "tableSha256" : urls[i] === "--markdown-sha256" ? "markdownSha256" : null;
       if (!field || endpoint.searchParams.has(field) || !isHash(urls[i + 1])) {
-        throw new Error("Resolve needs 1 URL and optional unique table or Markdown SHA-256 pins from the free preview.");
+        throw new Error("Resolve needs 1 URL and optional unique source, table or Markdown SHA-256 pins from the free preview.");
       }
       endpoint.searchParams.set(field, urls[i + 1]);
     }
@@ -675,12 +676,23 @@ export function auditPageObservation(page, expectedUrl, { source, sample = false
   return { signatureValid: true, sourceCompared: source !== undefined, kid, ...claims };
 }
 
+function sourceMatches(page, expected, url) {
+  return isHash(expected) && typeof url === "string" && page?.url === url && page.sourceSha256 === expected &&
+    Number.isSafeInteger(page.sourceBytes) && page.sourceBytes > 0 &&
+    Number.isInteger(page.status) && page.status >= 200 && page.status < 300;
+}
+
 export async function checkPagePins(endpoint, preview) {
   const targets = endpoint.searchParams.getAll("url"), pins = endpoint.searchParams.getAll("tableSha256");
   const hashes = endpoint.searchParams.getAll("markdownSha256");
-  if (targets.length !== 1 || pins.length > 1 || hashes.length > 1 || !(pins.length || hashes.length) ||
-      ![...pins, ...hashes].every(isHash)) throw new Error("Invalid page pins or URL.");
+  const sources = endpoint.searchParams.getAll("sourceSha256");
+  const all = [...pins, ...hashes, ...sources];
+  if (targets.length !== 1 || pins.length > 1 || hashes.length > 1 || sources.length > 1 ||
+      !all.length || !all.every(isHash)) throw new Error("Invalid page pins or URL.");
   const page = await preview(targets[0]);
+  if (sources.length && !sourceMatches(page, sources[0], targets[0])) {
+    throw new Error("Source missing or changed. Preview again before paying.");
+  }
   if (hashes.length && (page?.url !== targets[0] || page.markdownSha256 !== hashes[0] ||
       !Number.isInteger(page.fullMarkdownChars) || page.fullMarkdownChars < 1)) {
     throw new Error("Markdown missing or changed. Preview again before paying.");
@@ -1237,6 +1249,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("markdownSha256")) {
     receipt.previewMarkdownSha256 = endpoint.searchParams.get("markdownSha256");
   }
+  if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("sourceSha256")) {
+    receipt.previewSourceSha256 = endpoint.searchParams.get("sourceSha256");
+  }
   if (endpoint.pathname === "/api/pricing-snapshot") {
     receipt.previewEvidence = endpoint.searchParams.get("evidence")?.split(",") || [];
     receipt.previewUrls = [...new Set(endpoint.searchParams.getAll("url"))];
@@ -1254,6 +1269,8 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   } else if (endpoint.pathname === "/api/weather" && (!verifyWeather(body, edition) ||
       (endpoint.searchParams.has("requireWindow") && !body.windowCount))) {
     deliveryError ||= "Forecast does not match the preview";
+  } else if (receipt.previewSourceSha256 && !sourceMatches(body, receipt.previewSourceSha256, endpoint.searchParams.get("url"))) {
+    deliveryError ||= "Source does not match the preview";
   } else if (receipt.previewMarkdownSha256 && (body.url !== endpoint.searchParams.get("url") ||
       !verifyMarkdown(body, receipt.previewMarkdownSha256))) {
     deliveryError ||= "Markdown does not match the preview";
@@ -1305,7 +1322,7 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
 }
 
 async function pinPurchase(endpoint, fetchImpl) {
-  if (endpoint.pathname === "/api/resolve" && (endpoint.searchParams.has("tableSha256") || endpoint.searchParams.has("markdownSha256"))) {
+  if (endpoint.pathname === "/api/resolve" && ["sourceSha256", "tableSha256", "markdownSha256"].some(k => endpoint.searchParams.has(k))) {
     await checkPagePins(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
   }
   if (endpoint.pathname === "/api/pricing-snapshot") {
@@ -1420,7 +1437,7 @@ export async function main(argv = process.argv.slice(2)) {
   audit tables --receipt <pinned-resolve-receipt> (offline)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
   audit page --receipt <file> --url <requested-url> [--source <original-bytes>] [--sample] (offline)
-  inspect|pay resolve <url> [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
+  inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
@@ -1487,8 +1504,11 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
           !(args.length === 4 || (args.length === 6 && args[4] === "--source" && args[5]))) {
         throw new Error("Use audit page --receipt <file> --url <requested-url> [--source <file>] [--sample].");
       }
-      const { body, deliveryError } = JSON.parse(await readFile(args[1], "utf8"));
+      const { body, deliveryError, previewSourceSha256 } = JSON.parse(await readFile(args[1], "utf8"));
       if (deliveryError) throw new Error("Receipt records a delivery error. Do not repurchase.");
+      if (previewSourceSha256 !== undefined && (!isHash(previewSourceSha256) || previewSourceSha256 !== body?.sourceSha256)) {
+        throw new Error("Source does not match the saved preview. Do not repurchase.");
+      }
       const source = args[5] ? await readFile(args[5]) : undefined;
       console.log(JSON.stringify(auditPageObservation(body, args[3], { source, sample }), null, 2));
       return;

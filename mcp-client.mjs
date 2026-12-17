@@ -41,6 +41,7 @@ function callParams(baseUrl, action, urls, retainAccess = false) {
     name: action.replaceAll("-", "_"), arguments: qa ? qaRequest(urls) :
       action.startsWith("x402-") || action.startsWith("gpu-") || action === "weather"
       ? Object.fromEntries(endpoint.searchParams) : { urls: endpoint.searchParams.getAll("url"),
+        ...(endpoint.searchParams.has("sourceSha256") ? { sourceSha256: endpoint.searchParams.get("sourceSha256") } : {}),
         ...(endpoint.searchParams.has("tableSha256") ? { tableSha256: endpoint.searchParams.get("tableSha256") } : {}),
         ...(endpoint.searchParams.has("markdownSha256") ? { markdownSha256: endpoint.searchParams.get("markdownSha256") } : {}) },
     ...(retainAccess ? { _meta: {
@@ -93,7 +94,8 @@ export async function payMcp(client, baseUrl, action, urls, {
       if (preview.isError) throw new Error("Card preview unavailable. No payment attempted.");
       qaPin = pinQa(params.arguments, preview.structuredContent);
     }
-    if (action === "pricing-snapshot" || (action === "resolve" && (params.arguments.tableSha256 || params.arguments.markdownSha256))) {
+    if (action === "pricing-snapshot" || (action === "resolve" &&
+        (params.arguments.sourceSha256 || params.arguments.tableSha256 || params.arguments.markdownSha256))) {
       const check = action === "pricing-snapshot" ? pinPriceEvidence : checkPagePins;
       await check(expected, async url => {
         const preview = await client.callTool({ name: "preview_page", arguments: { url } });
@@ -171,7 +173,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
   inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
-  inspect|pay resolve <url> [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
+  inspect|pay resolve <url> [--source-sha256 <hash>] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
   pay <action> [same arguments as inspect] [--request-sha256 <hash from fetchdelta prepare>] [--receipt <file>]
   poll <receipt-file>
 

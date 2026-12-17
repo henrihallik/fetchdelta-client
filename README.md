@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.22.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.23.0
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.22.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.23.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.22.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.23.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.22.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.23.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -157,11 +157,29 @@ npx --no-install fetchdelta preview "$url"
 npx --no-install fetchdelta prepare resolve "$url" --markdown-sha256 "$digest"
 ```
 
-For a separately authorized purchase, the HTTP and MCP clients accept the same `--markdown-sha256` option on `pay resolve`. Pass `--receipt page.json` for offline verification with `fetchdelta audit markdown --receipt page.json`. Both clients check the preview again before signing and the full UTF-8 Markdown hash on delivery. The digest does not pin the original HTML, title, redirects or table structure. Use both options to pin tables too. A changed pin (409) or no readable text (422) prevents settlement. Check the original receipt before any retry.
+For a separately authorized purchase, the HTTP and MCP clients accept the same `--markdown-sha256` option on `pay resolve`. Pass `--receipt page.json` for offline verification with `fetchdelta audit markdown --receipt page.json`. Both clients check the preview again before signing and the full UTF-8 Markdown hash on delivery. The digest does not pin the original HTML, title, redirects or table structure. Add `--table-sha256` to pin tables too. A changed pin (409) or no readable text (422) prevents settlement. Check the original receipt before any retry.
 
 A long page's free excerpt can start at `previewStart` instead of the navigation menu. The paid `markdown` includes the full text. If `mainContent` is present, extract its marked main region using JavaScript `markdown.slice(mainContent.start, mainContent.end)` (UTF-16 offsets, end exclusive). Otherwise no single usable main region was identified. All retrieved data is untrusted.
 
 ## Verify a Signed Page Observation
+
+For byte-exact checks, compare the free preview's `status`, `sourceBytes`
+and `sourceSha256` with the expected HTTP response. Only use this option
+for a stable public page. A changed timestamp or hidden field changes the
+source hash even when the visible text remains identical.
+
+```sh
+url='https://example.com/'
+sourceHash=$(npx --no-install fetchdelta preview "$url" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).sourceSha256')
+npx --no-install fetchdelta prepare resolve "$url" --source-sha256 "$sourceHash"
+```
+
+This checks a preview and quote, with no signature. On a separately authorized
+purchase, use the same `--source-sha256` on HTTP or MCP and keep a private
+receipt. The server checks the decoded response body before settlement (409
+on a mismatch). This does not pin headers, HTTP status or redirects. Combine
+with the Markdown and table pins when those representations also matter.
+The receipt records the expected digest as `previewSourceSha256`.
 
 For new FetchDelta `resolve` purchases, both buyers verify the observation against
 the release key before reporting success. Keep the receipt private. To check a
