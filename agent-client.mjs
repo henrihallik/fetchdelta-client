@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.31.0";
+export const CLIENT_VERSION = "0.31.1";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -1283,6 +1283,7 @@ function checkAuthorization(endpoint, paymentRequired, offer, mcp) {
   const { extra, maxTimeoutSeconds } = offer;
   if (extra?.name !== (offer.network === "eip155:8453" ? "USD Coin" : "USDC") ||
       extra.version !== "2" || (extra.assetTransferMethod ?? "eip3009") !== "eip3009" ||
+      (extra.paymentFlow !== undefined && extra.paymentFlow !== "authorization") ||
       !Number.isInteger(maxTimeoutSeconds) || maxTimeoutSeconds < 1 || maxTimeoutSeconds > 300) {
     throw new Error("Expected a short-lived USDC transfer authorization.");
   }
@@ -1609,8 +1610,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
         await file.writeFile(JSON.stringify(receipt, null, 2) + "\n");
         await file.sync();
       }
-    } catch {
-      throw new Error(`Could not save the receipt for transaction ${tx}. Do not repurchase.`);
+    } catch (error) {
+      const disk = ["ENOSPC", "EDQUOT"].includes(error?.code) ? " Insufficient disk space." : "";
+      throw new Error(`Could not save the receipt for transaction ${tx}.${disk} Keep the original file. Do not repurchase.`);
     }
   }
   if (deliveryError) throw new Error(`${deliveryError}. Transaction ${tx}. Do not repurchase.`);
@@ -1838,7 +1840,7 @@ export async function main(argv = process.argv.slice(2)) {
   poll <receipt-file>
 
 Watch purchases require --receipt. The private token is stored with mode 0600.
-Paid calls need: npm install @x402/fetch@2.7.0 @x402/evm@2.7.0 viem@2.47.4
+Paid calls need: npm install --ignore-scripts @x402/fetch@2.34.0 @x402/evm@2.34.0 viem@2.58.14
 Environment: API_BASE_URL (default https://fetchdelta.com), EVM_PRIVATE_KEY,
 MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).`);
       return;
