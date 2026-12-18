@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.32.0";
+export const CLIENT_VERSION = "0.33.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -66,7 +66,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     return endpoint;
   }
   if (action === "weather") {
-    const allowed = ["city", "country", "lat", "lon", "station", "timezone", "maxPrecipPct", "maxWindKph", "minTempC", "maxTempC", "durationHours", "eventStart", "requireWindow", "edition"];
+    const allowed = ["city", "country", "lat", "lon", "station", "timezone", "localHours", "maxPrecipPct", "maxWindKph", "minTempC", "maxTempC", "durationHours", "eventStart", "requireWindow", "edition"];
     if (!Array.isArray(urls) || urls.length % 2) throw new Error("Weather requires named options.");
     const q = endpoint.searchParams;
     for (let i = 0; i < urls.length; i += 2) {
@@ -82,6 +82,9 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     if (q.has("lat") !== q.has("lon") || Number(q.has("city")) + Number(q.has("lat")) + Number(q.has("station")) !== 1 ||
         (q.has("country") && !q.has("city"))) {
       throw new Error("Use --city [--country], --lat with --lon, or --station.");
+    }
+    if (q.has("localHours") && (!validLocalHours(q.get("localHours")) || (!q.has("city") && !q.has("timezone")))) {
+      throw new Error("Use --localHours HH:MM-HH:MM with a city or explicit --timezone.");
     }
     return endpoint;
   }
@@ -1094,6 +1097,26 @@ function validDailyZone(zone) {
   }
 }
 
+function validLocalHours(value) {
+  return typeof value === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d-(?:[01]\d|2[0-3]):[0-5]\d$/.test(value) &&
+    value.slice(0, 5) !== value.slice(6);
+}
+
+function localHourCheck(range, timeZone) {
+  if (!validLocalHours(range) || !validDailyZone(timeZone)) return null;
+  const clock = new Intl.DateTimeFormat("en-GB", { timeZone, hourCycle: "h23", hour: "2-digit", minute: "2-digit" });
+  const minutes = value => Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5));
+  const [start, end] = range.split("-").map(minutes);
+  const span = (end - start + 1440) % 1440;
+  return hour => {
+    const until = Date.parse(hour?.end);
+    if (!Number.isFinite(until) || until % 3600000) return false;
+    const offset = stamp => (minutes(clock.format(stamp)) - start + 1440) % 1440;
+    const a = offset(until - 3600000);
+    return a + 60 <= span && offset(until - 60000) === a + 59;
+  };
+}
+
 function forecastLocationMatches(data, endpoint) {
   const q = endpoint.searchParams;
   const { station, place } = data ?? {};
@@ -1124,6 +1147,8 @@ function forecastLocationMatches(data, endpoint) {
 
 function forecastLimitsMatch(data, endpoint) {
   const q = endpoint.searchParams;
+  if (data?.limits?.localHours !== (q.get("localHours") ?? undefined) ||
+      (q.has("localHours") && (!validLocalHours(q.get("localHours")) || (!q.has("city") && !q.has("timezone"))))) return false;
   const defaults = { durationHours: 2, maxPrecipPct: 25, maxWindKph: 20, minTempC: null, maxTempC: null };
   if (Object.entries(defaults).some(([k, v]) => data.limits?.[k] !== (q.has(k) ? Number(q.get(k)) : v))) return false;
   const duration = data.limits.durationHours;
@@ -1174,15 +1199,34 @@ export function checkWeatherPreview(preview, endpoint) {
 export function verifyWeather(body, expected) {
   if (!isHash(expected) || body?.edition !== expected) return false;
   const { edition, ...data } = body;
+  const limits = data.limits;
+  const allowed = limits?.localHours === undefined ? () => true : localHourCheck(limits.localHours, data.dailyTimezone);
+  if (!allowed) return false;
+  const matches = h => [h?.precipPct, h?.windKph, h?.tempC].every(Number.isFinite) &&
+    h.precipPct <= limits.maxPrecipPct && h.windKph <= limits.maxWindKph &&
+    (limits.minTempC === null || h.tempC >= limits.minTempC) &&
+    (limits.maxTempC === null || h.tempC <= limits.maxTempC) && allowed(h);
+  if (limits?.localHours) {
+    if (!Array.isArray(data.hourly) || data.hourly.length !== 48 || !Array.isArray(data.windows) ||
+        !Number.isInteger(limits.durationHours) || limits.durationHours < 1 || limits.durationHours > 48) return false;
+    const runs = [];
+    let hours = 0;
+    for (let i = 0; i <= 48; i++) {
+      if (i < 48 && matches(data.hourly[i])) { hours++; continue; }
+      if (hours >= limits.durationHours) runs.push([i - hours, i, hours]);
+      hours = 0;
+    }
+    const start = Date.parse(data.forecastStart);
+    if (data.windows.length !== runs.length || !data.hourly.every((h, i) => Date.parse(h?.end) === start + (i + 1) * 3600000) ||
+        !runs.every(([a, b, count], i) => data.windows[i]?.hours === count &&
+          Date.parse(data.windows[i].start) === start + a * 3600000 && Date.parse(data.windows[i].end) === start + b * 3600000)) return false;
+  }
   if (data.event !== undefined) {
     const e = data.event;
-    const limits = data.limits;
     if (!limits || !Array.isArray(e?.hourly) || e.hourly.length !== e.hours || e.hours < 1 || e.hours > 49 ||
         !e.hourly.every((h, i) => h && Date.parse(h.end) === Date.parse(e.coveredFrom) + (i + 1) * 3600000 &&
           [h.precipPct, h.windKph, h.tempC].every(Number.isFinite) &&
-          h.matches === (h.precipPct <= limits.maxPrecipPct && h.windKph <= limits.maxWindKph &&
-            (limits.minTempC === null || h.tempC >= limits.minTempC) &&
-            (limits.maxTempC === null || h.tempC <= limits.maxTempC))) ||
+          h.matches === matches(h)) ||
         e.matches !== e.hourly.every(h => h.matches)) return false;
   }
   return Array.isArray(data.windows) && data.windowCount === data.windows.length &&
@@ -1867,7 +1911,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
-  preview|inspect|pay weather --city <name> [--country GB] [--eventStart <ISO-minute-with-Z-or-offset>] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1]
+  preview|inspect|pay weather --city <name> [--country GB] [--localHours 08:00-17:00] [--eventStart <ISO-minute-with-Z-or-offset>] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1]
   For multiple matches use a covered place.choices previewPath. US cities: --city "City, ST" --country US.
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --timezone Europe/Tallinn --minTempC 10 --maxTempC 25 --requireWindow 1 --edition <hash>
   inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]

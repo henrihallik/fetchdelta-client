@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.32.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.33.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.32.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.33.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.32.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.33.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.32.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.33.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -583,6 +583,19 @@ fetchdelta unpack gpu.json history.json
 The last command runs offline. Both commands involving files create new owner-only files and refuse overwrites. The receipt contains `body.archive.data` (base64 gzip). The client verifies `archive.sha256` over compressed bytes and `body.edition` over the decoded JSON. JavaScript HTTP buyers can use `receiptPath` and call `decodeGpuArchive(receipt.body)` to obtain the JSON bytes.
 
 ## Weather Windows
+
+For a repeating time range in the city's time zone, use
+[`localHours=08:00-17:00`](https://fetchdelta.com/api/weather/preview?city=Tallinn&localHours=08:00-17:00&requireWindow=1)
+and verify `dailyTimezone`. With coordinates or a station, give `--timezone`
+explicitly. An earlier end means overnight, e.g. `22:00-06:00`; equal
+bounds are invalid. Only full forecast hours inside the range qualify.
+This filters matching windows, each day's longest window and each event
+hour, not the underlying forecast, daily extremes or totals. Durations
+are elapsed hours, even across a clock change. It is not a daylight filter.
+
+```sh
+npx --no-install fetchdelta preview weather --city Tallinn --localHours 08:00-17:00 --requireWindow 1
+```
 
 For scheduling, [preview with a match required](https://fetchdelta.com/api/weather/preview?city=Tallinn&durationHours=3&requireWindow=1). `windowCount` is the number of contiguous qualifying runs within the next 48 full hours. Stop for free if the count is enough. Without `eventStart`, `requireWindow=1` and zero matches suppress the offer and prevent settlement (422). Omit the guard for a full forecast regardless of matches.
 
