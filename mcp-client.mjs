@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import {
   buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview,
   CLIENT_VERSION, checkRequestPin, checkSellerHost, createBuyer, finishPurchase, marketPreviewArgs, pinPriceEvidence,
-  pagePreviewArgs, pinQa, prices, purchaseArgs, qaRequest, readQaRecord, reserveReceipt, unpackGpu,
+  pagePreviewArgs, pinDiff, pinQa, prices, purchaseArgs, qaRequest, readQaRecord, reserveReceipt, unpackGpu,
 } from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
@@ -43,6 +43,7 @@ function callParams(baseUrl, action, urls, retainAccess = false) {
       ? Object.fromEntries(endpoint.searchParams) : { urls: endpoint.searchParams.getAll("url"),
         ...(endpoint.searchParams.has("includeSource") ? { includeSource: true } : {}),
         ...(endpoint.searchParams.has("sourceSha256") ? { sourceSha256: endpoint.searchParams.get("sourceSha256") } : {}),
+        ...(endpoint.searchParams.has("sinceSha256") ? { sinceSha256: endpoint.searchParams.get("sinceSha256") } : {}),
         ...(endpoint.searchParams.has("tableSha256") ? { tableSha256: endpoint.searchParams.get("tableSha256") } : {}),
         ...(endpoint.searchParams.has("markdownSha256") ? { markdownSha256: endpoint.searchParams.get("markdownSha256") } : {}) },
     ...(retainAccess ? { _meta: {
@@ -97,9 +98,9 @@ export async function payMcp(client, baseUrl, action, urls, {
       if (preview.isError) throw new Error("Card preview unavailable. No payment attempted.");
       qaPin = pinQa(params.arguments, preview.structuredContent);
     }
-    if (action === "pricing-snapshot" || (action === "resolve" &&
+    if (action === "pricing-snapshot" || action === "diff" || (action === "resolve" &&
         (params.arguments.sourceSha256 || params.arguments.tableSha256 || params.arguments.markdownSha256))) {
-      const check = action === "pricing-snapshot" ? pinPriceEvidence : checkPagePins;
+      const check = action === "pricing-snapshot" ? pinPriceEvidence : action === "diff" ? pinDiff : checkPagePins;
       await check(expected, async url => {
         const preview = await client.callTool({ name: "preview_page", arguments: {
           url, ...(params.arguments.includeSource && { includeSource: true }),
@@ -108,6 +109,9 @@ export async function payMcp(client, baseUrl, action, urls, {
         return preview.structuredContent;
       });
       if (action === "pricing-snapshot") params.arguments.evidence = expected.searchParams.get("evidence");
+      if (action === "diff" && expected.searchParams.has("markdownSha256")) {
+        params.arguments.markdownSha256 = expected.searchParams.get("markdownSha256");
+      }
     }
     if (action === "weather") {
       const preview = await client.callTool({ name: "preview_weather", arguments: params.arguments });
@@ -181,7 +185,8 @@ export async function main(argv = process.argv.slice(2)) {
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --timezone Europe/Tallinn --eventStart <ISO-minute-with-Z-or-offset> --minTempC 10 --maxTempC 25
   inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
-  inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
+  inspect|pay diff <url> [--since-sha256 <prior diff currentHash>] [--markdown-sha256 <new hash>]
+  inspect <pricing-snapshot|page-watch-30d> <url> [url...]
   inspect|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
   pay <action> [same arguments as inspect] [--request-sha256 <hash from fetchdelta prepare>] [--receipt <file>]

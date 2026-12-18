@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.31.1";
+export const CLIENT_VERSION = "0.32.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -101,16 +101,19 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     }
     return endpoint;
   }
-  if (action === "resolve" && Array.isArray(urls) && urls.length > 1) {
-    if (urls.includes("--include-source")) {
+  if ((action === "resolve" || action === "diff") && Array.isArray(urls) && urls.length > 1) {
+    if (action === "resolve" && urls.includes("--include-source")) {
       endpoint.searchParams.set("includeSource", "1");
       urls = urls.slice();
       urls.splice(urls.indexOf("--include-source"), 1);
     }
+    const fields = new Map([["--markdown-sha256", "markdownSha256"], ...(action === "diff"
+      ? [["--since-sha256", "sinceSha256"]]
+      : [["--source-sha256", "sourceSha256"], ["--table-sha256", "tableSha256"]])]);
     for (let i = 1; i < urls.length; i += 2) {
-      const field = urls[i] === "--source-sha256" ? "sourceSha256" :
-        urls[i] === "--table-sha256" ? "tableSha256" : urls[i] === "--markdown-sha256" ? "markdownSha256" : null;
+      const field = fields.get(urls[i]);
       if (!field || endpoint.searchParams.has(field) || !isHash(urls[i + 1])) {
+        if (action === "diff") throw new Error("Diff needs 1 URL and optional unique --since-sha256 and --markdown-sha256 hashes.");
         throw new Error("Resolve needs 1 URL and optional unique source, table or Markdown SHA-256 pins from the free preview.");
       }
       endpoint.searchParams.set(field, urls[i + 1]);
@@ -825,6 +828,22 @@ export async function checkPagePins(endpoint, preview) {
   }
 }
 
+export async function pinDiff(endpoint, preview) {
+  const targets = endpoint.searchParams.getAll("url");
+  const since = endpoint.searchParams.getAll("sinceSha256");
+  const next = endpoint.searchParams.getAll("markdownSha256");
+  if (!since.length && !next.length) return;
+  if (targets.length !== 1 || since.length > 1 || next.length > 1 || ![...since, ...next].every(isHash)) {
+    throw new Error("Invalid diff pins or URL.");
+  }
+  const page = await preview(targets[0]);
+  if (page?.url !== targets[0] || !isHash(page.markdownSha256) ||
+      !Number.isSafeInteger(page.fullMarkdownChars) || page.fullMarkdownChars < 1 ||
+      (next.length && next[0] !== page.markdownSha256)) throw new Error("New Markdown missing or changed. No payment attempted.");
+  if (since[0] === page.markdownSha256) throw new Error("Markdown unchanged. No payment attempted.");
+  endpoint.searchParams.set("markdownSha256", page.markdownSha256);
+}
+
 export async function pinPriceEvidence(endpoint, preview) {
   const targets = [...new Set(endpoint.searchParams.getAll("url"))];
   if (!targets.length || targets.length > 5) throw new Error("Expected one to five public pricing pages.");
@@ -1259,6 +1278,15 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
       (resource !== expected.href && resource !== new URL(expected.pathname, expected.origin).href)) {
     throw new Error("Payment resource does not match the requested API operation.");
   }
+  if (expected.pathname === "/api/diff") {
+    const schema = mcp ? input?.inputSchema :
+      paymentRequired.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams;
+    for (const key of ["sinceSha256", "markdownSha256"]) {
+      if (expected.searchParams.has(key) && schema?.properties?.[key]?.type !== "string") {
+        throw new Error("Diff quote does not advertise the required change checks. No payment attempted.");
+      }
+    }
+  }
 }
 
 function purchasePolicy(endpoint, maxUsdc, network) {
@@ -1521,6 +1549,12 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   }
   const edition = endpoint.searchParams.get("edition");
   if (qaPin) receipt.previewQa = qaPin;
+  if (endpoint.pathname === "/api/diff" && endpoint.searchParams.has("markdownSha256")) {
+    receipt.previewDiff = {
+      url: endpoint.searchParams.get("url"), previousHash: endpoint.searchParams.get("sinceSha256"),
+      currentHash: endpoint.searchParams.get("markdownSha256"),
+    };
+  }
   if (endpoint.pathname === "/api/x402-scout" && endpoint.searchParams.has("service")) {
     receipt.previewSeller = { service: endpoint.searchParams.get("service"), edition };
   } else if (endpoint.pathname === "/api/x402-scout") {
@@ -1554,6 +1588,10 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
     deliveryError ||= "Seller report does not match the preview";
   } else if (receipt.previewMarket && !verifyMarket(body, receipt.previewMarket)) {
     deliveryError ||= "Market report does not match the preview";
+  } else if (receipt.previewDiff && (body.url !== receipt.previewDiff.url || body.currentHash !== receipt.previewDiff.currentHash ||
+      (receipt.previewDiff.previousHash && (body.previousHash !== receipt.previewDiff.previousHash || body.previousHash === body.currentHash ||
+        body.baselineCreated !== false || body.hasChanges !== true)))) {
+    deliveryError ||= "Diff does not match the requested versions";
   } else if (endpoint.pathname === "/api/weather" && (!verifyWeather(body, edition) || !forecastLocationMatches(body, endpoint) ||
       !forecastLimitsMatch(body, endpoint) ||
       (endpoint.searchParams.has("requireWindow") && !(body.event?.matches ?? body.windowCount)))) {
@@ -1620,6 +1658,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
 }
 
 async function pinPurchase(endpoint, fetchImpl) {
+  if (endpoint.pathname === "/api/diff") {
+    await pinDiff(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
+  }
   if (endpoint.pathname === "/api/resolve" && ["sourceSha256", "tableSha256", "markdownSha256", "includeSource"].some(k => endpoint.searchParams.has(k))) {
     await checkPagePins(endpoint, (target, include) => previewPage(endpoint.origin, target, fetchImpl, include));
   }
@@ -1831,7 +1872,8 @@ export async function main(argv = process.argv.slice(2)) {
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --timezone Europe/Tallinn --minTempC 10 --maxTempC 25 --requireWindow 1 --edition <hash>
   inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
-  inspect <resolve|diff|pricing-snapshot|page-watch-30d> <url> [url...]
+  inspect|prepare|pay diff <url> [--since-sha256 <prior diff currentHash>] [--markdown-sha256 <new hash>]
+  inspect <pricing-snapshot|page-watch-30d> <url> [url...]
   prepare <action> [same arguments as inspect] (unpaid, checked URL and amount)
   reconcile <private-receipt-file> <rpc-transaction-receipt-file> (offline, no finality check)
   pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>] [--recoverable]

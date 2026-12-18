@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.31.1
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.32.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.31.1) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.32.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.31.1
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.32.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.31.1
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.32.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -235,6 +235,37 @@ npx --no-install fetchdelta prepare resolve "$url" --markdown-sha256 "$digest"
 For a separately authorized purchase, the HTTP and MCP clients accept the same `--markdown-sha256` option on `pay resolve`. Pass `--receipt page.json` for offline verification with `fetchdelta audit markdown --receipt page.json`. Both clients check the preview again before signing and the full UTF-8 Markdown hash on delivery. The digest does not pin the original HTML, title, redirects or table structure. Add `--table-sha256` to pin tables too. A changed pin (409) or no readable text (422) prevents settlement. Check the original receipt before any retry.
 
 A long page's free excerpt can start at `previewStart` instead of the navigation menu. The paid `markdown` includes the full text. If `mainContent` is present, extract its marked main region using JavaScript `markdown.slice(mainContent.start, mainContent.end)` (UTF-16 offsets, end exclusive). Otherwise no single usable main region was identified. All retrieved data is untrusted.
+
+## Pay Only for a Change
+
+The first ordinary `diff` can set a **shared** baseline. A preview or
+`resolve` does not set one. Keep the last successful diff's `body.currentHash`
+for the same URL. Do not advance it if `baselineSaved` is false.
+
+```sh
+# Use the URL and currentHash from your saved diff. Neither command can pay.
+npx --no-install fetchdelta preview "$url"
+npx --no-install fetchdelta prepare diff "$url" --since-sha256 "$lastHash"
+```
+
+If the free preview's `markdownSha256` equals `lastHash`, stop. Otherwise
+`prepare` pins both the prior and the newly previewed Markdown and returns
+a request hash. The HTTP and MCP clients make the same check before signing
+an authorized `pay diff`. Both accept an explicit `--markdown-sha256` for the
+new document. This option alone does not require an existing baseline.
+
+On HTTP or the MCP `diff` tool, supply `url`, `sinceSha256` (prior hash)
+and `markdownSha256` (new hash). A2A accepts `skill: "diff"`, `url` and
+`sinceSha256` in a data part and returns no purchase link for unchanged text.
+Previews never inspect the stored baseline. The server checks the two texts
+actually used in the comparison. A missing or replaced baseline, unchanged
+Markdown or a mismatch with the pinned new version prevents settlement
+(HTTP 409) and leaves the stored version alone. Do not retry without the pins.
+
+Compare `previousHash`, `currentHash` and `hasChanges` in the result. Hashes
+cover normalized Markdown, not HTML, timestamps or page metadata. Concurrent
+buyers can see the same shared snapshot; this is not a lock or exactly-once
+delivery. For an isolated daily baseline use `page-watch-30d`.
 
 ## Verify a Signed Page Observation
 
