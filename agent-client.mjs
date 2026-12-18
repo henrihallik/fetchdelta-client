@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.30.0";
+export const CLIENT_VERSION = "0.31.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -15,7 +15,7 @@ const PRODUCTS = {
   "x402-market": { path: "/api/x402-market", maxUrls: 0, price: "0.50" },
   weather: { path: "/api/weather", maxUrls: 0, price: "0.005" },
   "gpu-prices": { path: "/api/gpu-prices", maxUrls: 0, price: "0.02" },
-  "gpu-history": { path: "/api/gpu-history", maxUrls: 0, price: "2.00" },
+  "gpu-history": { path: "/api/gpu-history", maxUrls: 0, price: "0.99" },
   "gpu-series": { path: "/api/gpu-series", maxUrls: 0, price: "0.05" },
   "data-qa": { path: "/api/data-qa", method: "POST", price: "0.10" },
 };
@@ -1269,6 +1269,15 @@ function purchasePolicy(endpoint, maxUsdc, network) {
   return (version, offers) => ceiling(version, budget(version, offers));
 }
 
+// Read-only checks also recognize the exact pre-0.31 archive price. Never
+// register this as a buyer policy: new signatures require today's ceiling.
+function validRecordedPayment(product, { network, asset, amount, payTo }) {
+  const legacy = product === PRODUCTS["gpu-history"] && amount === "2000000";
+  return paymentPolicy(legacy ? "2.00" : product.price, network)(2, [
+    { scheme: "exact", network, asset, amount, payTo },
+  ]).length === 1;
+}
+
 function checkAuthorization(endpoint, paymentRequired, offer, mcp) {
   checkPaymentResource(endpoint, paymentRequired, mcp);
   const { extra, maxTimeoutSeconds } = offer;
@@ -1295,9 +1304,9 @@ export function matchPaymentReceipt(attempt, rpc) {
   const product = Object.values(PRODUCTS).find(p => p.path === a?.operation);
   if (!product || !address(a.from) || !address(a.to) || !hash(a.nonce) || typeof a.network !== "string" ||
       !Object.hasOwn(USDC, a.network) ||
-      typeof a.value !== "string" || !paymentPolicy(product.price, a.network)(2, [{
-        scheme: "exact", network: a.network, asset: a.asset, payTo: a.to, amount: a.value,
-      }]).length) throw new Error("Missing or invalid FetchDelta authorization record.");
+      !validRecordedPayment(product, { network: a.network, asset: a.asset, payTo: a.to, amount: a.value })) {
+    throw new Error("Missing or invalid FetchDelta authorization record.");
+  }
   const mismatch = () => { throw new Error("No matching authorization and transfer. Outcome unknown; do not retry."); };
   if (tx?.status !== "0x1" || !hash(tx.transactionHash) || !hash(tx.blockHash) || !quantity(tx.blockNumber) ||
       (tx.chainId !== undefined && (!quantity(tx.chainId) || BigInt(tx.chainId) !== BigInt(a.network.slice(7)))) ||
@@ -1369,7 +1378,7 @@ export function auditDelivery(receipt, { sample = false, trustedKey = receiptKey
   const until = dataCutoff(path, body);
   if (payload !== encode(claims) || v !== 1 || !product || method !== (product.method || "GET") ||
       (main && (iss !== "https://fetchdelta.com" || network !== "eip155:8453")) ||
-      !paymentPolicy(product.price, network)(2, [{ scheme: "exact", network, asset, amount, payTo }]).length ||
+      !validRecordedPayment(product, { network, asset, amount, payTo }) ||
       !isHash(request) || (expectedRequestSha256 !== undefined && request !== expectedRequestSha256) ||
       (method === "POST" && request !== requestSha256(new URL(path, iss), body)) ||
       !Array.isArray(asOf) || !asOf.length || !asOf.every(t => typeof t === "string" && Number.isFinite(Date.parse(t))) ||
@@ -1745,8 +1754,7 @@ export async function recoverPurchase(path, output, fetchImpl = fetch) {
   let endpoint;
   try { endpoint = buildEndpoint(recoveryOrigin, action, recovery.args); } catch { invalid(); }
   if (auth.requestSha256 !== requestSha256(endpoint) || !isHash(endpoint.searchParams.get("edition")) ||
-      !purchasePolicy(endpoint, prices[action], auth.network)(2, [{ scheme: "exact", network: auth.network,
-        amount: auth.value, asset: auth.asset, payTo: auth.to }]).length ||
+      !validRecordedPayment(PRODUCTS[action], { network: auth.network, amount: auth.value, asset: auth.asset, payTo: auth.to }) ||
       (["gpu-prices", "gpu-series"].includes(action) || action === "x402-scout" && !endpoint.searchParams.has("service")
         ? !isHash(recovery.expectedComparison) : recovery.expectedComparison !== undefined)) invalid();
   let receipt;

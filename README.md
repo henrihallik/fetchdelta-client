@@ -9,7 +9,7 @@ The client is free and MIT-licensed. API purchases cost USDC on Base mainnet (`e
 Review the source before installation. This package is distributed from GitHub, not the npm registry.
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.30.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.31.0
 npx --no-install fetchdelta --help
 ```
 
@@ -29,12 +29,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.30.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.31.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.30.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.31.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -49,7 +49,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.30.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.31.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -85,10 +85,22 @@ These commands need no wallet and cannot pay. `discover` reads the API manifest 
 | `weather` | 0.005 USDC | None |
 | `gpu-prices` | 0.02 USDC | None |
 | `gpu-series` | 0.05 USDC | None |
-| `gpu-history` | 2.00 USDC | None |
+| `gpu-history` | 0.99 USDC | None |
 | `data-qa` | 0.10 USDC | One public agent record (JSON) |
 
 Inspect each endpoint for current terms. Both clients use the lower of the product price and `MAX_PAYMENT_USDC`. Even a larger limit cannot raise the catalog price. An agent runner must also enforce its authorized total budget across calls.
+
+Starting with v0.31.0, the full GPU archive is capped at 0.99 USDC. The
+previous 2.00 USDC price is recognized only for checking existing records
+and recovering a prior delivery, never for a new authorization. The 0.05
+single-family result is sufficient for one model's weekly series.
+
+GPU, weather and market HTTP quotes include a [Fair Offer](https://agoranome.com/standard.json)
+declaration with a free [synthetic sample](https://fetchdelta.com/samples/offers/gpu-history.json).
+To require a sample and data-only results, inspect the unpaid quote with
+`Accept-Proof: sample=any; instructions=none` and require `Proof-Match: met`.
+Use the same header and echo the extension on the signed request. These are
+seller declarations, not an external guarantee. Sample data is not current.
 
 ## Verify a Delivery
 
