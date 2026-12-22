@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.34.0";
+export const CLIENT_VERSION = "0.35.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -737,11 +737,12 @@ function leiUrl(lei) {
   throw Error("Expected one uppercase 20-character LEI with valid check digits.");
 }
 
-function leiRecord(lei, bytes) {
-  const invalid = () => { throw Error("Missing or unexpected public LEI record."); };
-  let doc;
-  try { doc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
-  catch { invalid(); }
+function recordText(v) {
+  return typeof v === "string" && v.trim() && v.length <= 1024 &&
+    !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(v);
+}
+
+function leiRecord(lei, doc, invalid) {
   const data = doc?.data, attr = data?.attributes;
   const record = {
     lei, legalName: attr?.entity?.legalName?.name, jurisdiction: attr?.entity?.jurisdiction,
@@ -749,22 +750,69 @@ function leiRecord(lei, bytes) {
     publishedAt: doc?.meta?.goldenCopy?.publishDate, lastUpdatedAt: attr?.registration?.lastUpdateDate,
   };
   if (doc?.errors || data?.type !== "lei-records" || data.id !== lei || attr?.lei !== lei ||
-      Object.values(record).some(v => typeof v !== "string" || !v.trim() || v.length > 1024 ||
-        /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(v)) ||
+      !Object.values(record).every(recordText) ||
       ![record.publishedAt, record.lastUpdatedAt].every(t => Number.isFinite(Date.parse(t)))) invalid();
   return record;
 }
 
-function leiArgs(url, digest) {
+const asicResource = "5c3914e6-413e-4a2c-b890-bf8efe3eabf2";
+const asicCredit = Object.freeze({
+  publisher: "Australian Securities and Investments Commission",
+  title: "ASIC - Company Dataset", url: "https://data.gov.au/data/dataset/asic-companies",
+  license: "https://creativecommons.org/licenses/by/3.0/au/",
+  changes: "Selected and renamed fields; unavailable ABN shown as null.",
+  scope: "Weekly company snapshot. Not live status, ABN validity, GST registration or identity verification.",
+});
+
+function validAustralianId(kind, id) {
+  if (typeof id !== "string" || /^0+$/.test(id)) return false;
+  const acn = kind === "acn";
+  if (!(acn ? /^[0-9]{9}$/ : /^[0-9]{11}$/).test(id)) return false;
+  // ASIC check digits: ACN includes the final digit; ABN subtracts one from the first digit.
+  const weights = acn ? [8, 7, 6, 5, 4, 3, 2, 1, 1] : [10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
+  return weights.reduce((sum, w, i) => sum + w * Number(id[i]), acn ? 0 : -10) % (acn ? 10 : 89) === 0;
+}
+
+function companyUrl(kind, id) {
+  if (kind === "lei") return leiUrl(id);
+  if (kind !== "acn" && kind !== "abn") throw Error("Use lei, acn or abn.");
+  if (!validAustralianId(kind, id)) {
+    throw Error("Expected one " + (kind === "acn" ? "9-digit ACN" : "11-digit ABN") + " with valid check digits.");
+  }
+  const filters = { [kind.toUpperCase()]: id, "Current Name Indicator": "Y" };
+  return "https://data.gov.au/data/api/3/action/datastore_search?resource_id=" + asicResource +
+    "&filters=" + encodeURIComponent(JSON.stringify(filters)) + "&limit=2";
+}
+
+function companyRecord(kind, id, bytes) {
+  const invalid = () => { throw Error("Missing or unexpected public " + kind.toUpperCase() + " record."); };
+  let doc;
+  try { doc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  catch { invalid(); }
+  if (kind === "lei") return leiRecord(id, doc, invalid);
+  const field = kind.toUpperCase(), result = doc?.result;
+  if (doc?.success !== true || doc.error || result?.resource_id !== asicResource ||
+      result.filters?.[field] !== id || result.filters["Current Name Indicator"] !== "Y" ||
+      result.total_was_estimated !== false || result.total !== 1 ||
+      !Array.isArray(result.records) || result.records.length !== 1) invalid();
+  const row = result.records[0];
+  if (row?.[field] !== id || row["Current Name Indicator"] !== "Y" ||
+      !validAustralianId("acn", row.ACN) || !recordText(row["Company Name"]) || !recordText(row.Status)) invalid();
+  const abn = [null, 0, "0"].includes(row.ABN) ? null : row.ABN;
+  if (abn !== null && !validAustralianId("abn", abn)) invalid();
+  return { acn: row.ACN, abn, companyName: row["Company Name"], companyStatus: row.Status, source: asicCredit };
+}
+
+function recordArgs(url, digest) {
   return [url, "--include-source", "--source-sha256", digest];
 }
 
 // The record itself is free. Only quote a signed copy of the exact bytes
 // read directly here. No server-supplied link, credentials or signing code.
-export async function checkLei(lei, { baseUrl = "https://fetchdelta.com", fetchImpl = fetch, maxUsdc, network } = {}) {
-  const sourceUrl = leiUrl(lei);
+export async function checkCompany(kind, id, { baseUrl = "https://fetchdelta.com", fetchImpl = fetch, maxUsdc, network } = {}) {
+  const sourceUrl = companyUrl(kind, id), name = kind.toUpperCase();
   if (validateBaseUrl(baseUrl).origin !== "https://fetchdelta.com" || (network && network !== "eip155:8453")) {
-    throw Error("The LEI receipt verifier requires the FetchDelta Base mainnet offer.");
+    throw Error("The " + name + " receipt verifier requires the FetchDelta Base mainnet offer.");
   }
   const response = await fetchImpl(sourceUrl, {
     headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(15000),
@@ -772,34 +820,37 @@ export async function checkLei(lei, { baseUrl = "https://fetchdelta.com", fetchI
   if (response.status !== 200 || !response.body || response.redirected || response.headers.has("content-range") ||
       !/^application\/(?:vnd\.api\+)?json(?:\s*;|$)/i.test(response.headers.get("content-type"))) {
     await response.body?.cancel();
-    throw Error("Public LEI record unavailable: HTTP " + response.status);
+    throw Error("Public " + name + " record unavailable: HTTP " + response.status);
   }
-  const bytes = await boundedSource(response, sourceLimit, "LEI record exceeds 256 KiB.");
-  const record = leiRecord(lei, bytes);
+  const bytes = await boundedSource(response, sourceLimit, name + " record exceeds 256 KiB.");
+  const record = companyRecord(kind, id, bytes);
   const sourceSha256 = sha256(bytes);
-  const resolveArgs = leiArgs(sourceUrl, sourceSha256);
+  const resolveArgs = recordArgs(sourceUrl, sourceSha256);
   const quote = await preparePurchase(baseUrl, "resolve", resolveArgs, { fetchImpl, maxUsdc, network });
   return { paid: false, record, sourceUrl, sourceSha256, sourceBytes: bytes.length, previewMatched: true,
     resolveArgs, quote, scope: "Free public data. Optional FetchDelta signed copy, not registry endorsement or identity verification." };
 }
 
-export function auditLei(lei, receipt, expectedRequestSha256, { pagePublicKey, deliveryPublicKey } = {}) {
-  const sourceUrl = leiUrl(lei);
+export function auditCompany(kind, id, receipt, expectedRequestSha256, { pagePublicKey, deliveryPublicKey } = {}) {
+  const sourceUrl = companyUrl(kind, id), name = kind.toUpperCase();
   const { body, previewSourceSha256: digest } = receipt || {};
   if (receipt?.includeSource !== true || !isHash(digest) || digest !== body?.sourceSha256 ||
       !isHash(expectedRequestSha256) || expectedRequestSha256 !== requestSha256(
-        buildEndpoint("https://fetchdelta.com", "resolve", leiArgs(sourceUrl, digest)))) {
-    throw Error("LEI receipt does not match the approved request. Do not repurchase.");
+        buildEndpoint("https://fetchdelta.com", "resolve", recordArgs(sourceUrl, digest)))) {
+    throw Error(name + " receipt does not match the approved request. Do not repurchase.");
   }
   const proof = auditPageObservation(body, sourceUrl, { trustedKey: pagePublicKey });
-  if (!proof.bundledSourceVerified) throw Error("No verified LEI source attachment. Do not repurchase.");
+  if (!proof.bundledSourceVerified) throw Error("No verified " + name + " source attachment. Do not repurchase.");
   const delivery = auditDelivery(receipt, { trustedKey: deliveryPublicKey, expectedRequestSha256 });
-  if (delivery.path !== "/api/resolve" || delivery.status !== 200) throw Error("Unexpected LEI delivery. Do not repurchase.");
-  return { record: leiRecord(lei, Buffer.from(body.sourceBase64, "base64")), sourceUrl, sourceSha256: digest,
+  if (delivery.path !== "/api/resolve" || delivery.status !== 200) throw Error("Unexpected " + name + " delivery. Do not repurchase.");
+  return { record: companyRecord(kind, id, Buffer.from(body.sourceBase64, "base64")), sourceUrl, sourceSha256: digest,
     sourceBytes: proof.sourceBytes, fetchedAt: proof.fetchedAt, observationSha256: proof.observationSha256,
     requestSha256: delivery.requestSha256, observationVerified: true, deliveryVerified: true, finalityChecked: false,
     scope: "Signed FetchDelta statements about a saved record, not its current status or a registry signature." };
 }
+
+export const checkLei = (id, options) => checkCompany("lei", id, options);
+export const auditLei = (id, receipt, digest, keys) => auditCompany("lei", id, receipt, digest, keys);
 
 export function verifyMarkdown(page, expected) {
   return isHash(expected) && page?.markdownSha256 === expected && typeof page.markdown === "string" &&
@@ -1969,6 +2020,8 @@ export async function main(argv = process.argv.slice(2)) {
   preview <url> [--include-source]
   check lei <LEI> (free public record, byte comparison and unpaid resolve quote)
   audit lei <LEI> --receipt <file> --request-sha256 <approved quote digest> (offline)
+  check acn|abn <digits> (free weekly ASIC company snapshot and unpaid resolve quote)
+  audit acn|abn <digits> --receipt <file> --request-sha256 <approved quote digest> (offline)
   preview market [--service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
   inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453]
     Unpaid JSON or PAYMENT-REQUIRED. Inspect offline; check sends only host to FetchDelta.
@@ -2047,19 +2100,20 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
-    if (mode === "check" && action === "lei") {
-      if (args.length !== 1) throw Error("Use check lei <LEI>.");
-      const result = await checkLei(args[0], { baseUrl, maxUsdc: process.env.MAX_PAYMENT_USDC || prices.resolve,
+    const company = ["lei", "acn", "abn"].includes(action);
+    if (mode === "check" && company) {
+      if (args.length !== 1) throw Error("Use check lei|acn|abn <identifier>.");
+      const result = await checkCompany(action, args[0], { baseUrl, maxUsdc: process.env.MAX_PAYMENT_USDC || prices.resolve,
         network: process.env.PAYMENT_NETWORK || "eip155:8453" });
       console.log(JSON.stringify(result, null, 2));
       return;
     }
-    if (mode === "audit" && action === "lei") {
+    if (mode === "audit" && company) {
       if (args.length !== 5 || args[1] !== "--receipt" || !args[2] || args[3] !== "--request-sha256" || !isHash(args[4])) {
-        throw Error("Use audit lei <LEI> --receipt <file> --request-sha256 <approved quote digest>.");
+        throw Error("Use audit lei|acn|abn <identifier> --receipt <file> --request-sha256 <approved quote digest>.");
       }
-      const bytes = await readBoundedFile(args[2], 1024 * 1024, "Expected one private LEI receipt up to 1 MiB.");
-      console.log(JSON.stringify(auditLei(args[0], JSON.parse(bytes.toString("utf8")), args[4]), null, 2));
+      const bytes = await readBoundedFile(args[2], 1024 * 1024, "Expected one private company receipt up to 1 MiB.");
+      console.log(JSON.stringify(auditCompany(action, args[0], JSON.parse(bytes.toString("utf8")), args[4]), null, 2));
       return;
     }
     if (mode === "audit" && action === "delivery") {

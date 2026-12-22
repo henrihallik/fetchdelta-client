@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.34.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.35.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.34.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.35.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.34.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.35.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.34.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.35.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -396,6 +396,46 @@ requested URL, attached bytes and identifier. It is not a registry signature,
 identity check, current status, independent timestamp or proof of finality.
 Public LEI data are available free under [CC0](https://www.gleif.org/en/meta/lei-data-terms-of-use/).
 FetchDelta is independent, not affiliated with or endorsed by GLEIF or an LEI issuer.
+
+## Check an Australian Company
+
+For a **company** with a known Australian Company Number (ACN, nine digits)
+or Australian Business Number (ABN, eleven digits), keep leading zeroes
+and omit spaces. These free commands send the identifier to data.gov.au
+and FetchDelta. No wallet, key or payment. These two examples refer to
+the same company, but are different requests with different hashes:
+
+```sh
+npx --no-install fetchdelta check acn 004028077
+npx --no-install fetchdelta check abn 49004028077
+```
+
+The client checks the digits locally, filters by the exact identifier
+and `Current Name Indicator=Y`, requires exactly one row and compares
+the full response bytes with the free preview. `record.companyStatus`
+is the status code in a **weekly snapshot**, not live status. A current
+name can be on a deregistered company. An unavailable ABN is `null`.
+Do not infer ABN validity, GST registration, identity or nonexistence
+from this dataset. Not all ABN holders are companies.
+
+Stop after the free lookup unless you need a signed copy. For an authorized
+0.002 USDC copy use the same pinned Resolve process as for LEI above.
+Never swap identifiers or reconstruct the URL from a search result.
+Verify the saved receipt against the original approved request offline:
+
+```sh
+npx --no-install fetchdelta audit acn 004028077 --receipt private.json --request-sha256 "$approved_digest"
+```
+
+For an ABN request, use `audit abn` with that ABN instead. The observation
+time is when FetchDelta fetched the data, not when ASIC updated it.
+Neither signature comes from the registry.
+
+Source: Australian Securities and Investments Commission,
+[ASIC - Company Dataset](https://data.gov.au/data/dataset/asic-companies),
+[CC BY 3.0 Australia](https://creativecommons.org/licenses/by/3.0/au/).
+The client selects and renames fields, normalizes missing ABNs and includes
+attribution in `record.source`. No affiliation or endorsement.
 
 ## Independent Timestamps
 
