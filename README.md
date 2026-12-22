@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.35.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.35.1
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.35.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.35.1) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.35.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.35.1
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.35.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.35.1
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -609,6 +609,22 @@ curl -fsS https://fetchdelta.com/a2a -H 'Content-Type: application/json' -H 'A2A
 The [free sample](https://fetchdelta.com/api/gpu-prices/preview) includes one rate when available, provider count, model IDs, dated sources, a weekly benchmark where supported, coverage, edition and archive metadata. Check dates before purchase. These reports do not rent GPUs or confirm capacity.
 
 Use an exact rental ID from `models` (such as `h100-sxm`) or pass a weekly ID from `archive.models` unchanged (such as `nvidia-h100`). A weekly ID matches a rental family only if both exist in this edition. Never strip the vendor or substitute a different variant when `comparisonAvailable` is false. Use the same ID and options for the preview and purchase. United Compute listings with conflicting memory sizes are not ranked; `coverage.excludedVramConflicts`, when present, counts these exclusions across the edition.
+
+### Check the billing unit
+
+The HTTP and MCP purchase paths check the preview's billed GPUs and
+cost before signing. They also check the delivered totals, provider
+counts, price order and single-node premium. A free preview or a paid
+comparison is **not** an authorization to rent compute.
+
+For example, a job requiring five GPUs on an eight-GPU unit at $3 per
+GPU-hour bills eight GPUs. The estimate for one whole hour is $24,
+not $15. Do not divide this by 60 to authorize a short job. First
+get the minimum duration and billing step from the provider. For one
+17-minute run, a confirmed 30-minute minimum with per-minute billing
+would yield $12 before extras, versus $6.80 with no minimum. If the
+terms or extra charges are not known, the full cost is not bounded by
+the estimate. The x402 quote is only for the report.
 
 ### Verify a rate without paying
 

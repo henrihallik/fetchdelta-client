@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.35.0";
+export const CLIENT_VERSION = "0.35.1";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -405,10 +405,57 @@ function matchesGpuWorkload(endpoint, result, rows) {
     q.gpus === Number(params.get("gpus") ?? 1) && q.hours === Number(params.get("hours") ?? 24) &&
     q.market === (params.get("market") ?? "on_demand") &&
     q.minVram === (params.has("minVram") ? Number(params.get("minVram")) : null) &&
-    q.placement === placement && Array.isArray(rows) && rows.length > 0 &&
-    rows.every(row => matchesGpuModel(q.model, row) && row.market === q.market && row.vramGb >= (q.minVram ?? 0) &&
-      Number.isInteger(row.unitGpus) && row.unitGpus > 0 && row.units === Math.ceil(q.gpus / row.unitGpus) &&
-      (placement !== "single_node" || row.units === 1));
+    q.placement === placement && validGpuRows(q, rows);
+}
+
+function validGpuRows(q, rows) {
+  return Number.isInteger(q.gpus) && q.gpus > 0 && q.gpus <= 1024 &&
+    Number.isInteger(q.hours) && q.hours > 0 && q.hours <= 8760 &&
+    ["any", "single_node"].includes(q.placement) && ["on_demand", "spot"].includes(q.market) &&
+    Array.isArray(rows) && rows.length > 0 &&
+    rows.every(row => matchesGpuModel(q.model, row) && row.market === q.market &&
+      Number.isFinite(row.vramGb) && row.vramGb > 0 && row.vramGb >= (q.minVram ?? 0) &&
+      Number.isSafeInteger(row.unitGpus) && row.unitGpus > 0 && row.units === Math.ceil(q.gpus / row.unitGpus) &&
+      (q.placement !== "single_node" || row.units === 1));
+}
+
+function validGpuCosts(result, rows) {
+  const { query, provenance } = result;
+  return rows.every(row => {
+    const { units, unitGpus, billedGpus, unit, usdPerGpuHour, unitUsdPerHour, totalUsd } = row;
+    if (![usdPerGpuHour, unitUsdPerHour, totalUsd].every(n => Number.isFinite(n) && n > 0) ||
+        !Number.isSafeInteger(billedGpus) || billedGpus !== units * unitGpus ||
+        (unit !== "per_node" && !(unit === "per_gpu" && unitGpus === 1))) return false;
+    // United Compute supplies the per-GPU rate. GPU Economy rounds it separately from the node price.
+    const nodePrice = unitGpus * usdPerGpuHour;
+    const consistent = provenance?.sources?.offers
+      ? Number(nodePrice.toFixed(8)) === unitUsdPerHour
+      : Math.abs(nodePrice - unitUsdPerHour) < 0.0001 * (unitGpus + 1);
+    return consistent && totalUsd === Number((units * unitUsdPerHour * query.hours).toFixed(6));
+  });
+}
+
+function validGpuRanking(result) {
+  const { query, ranking, providers, singleNode, singleNodeProviders } = result;
+  const ranked = rows => {
+    if (!validGpuRows(query, rows) || !validGpuCosts(result, rows)) return false;
+    const ids = new Set(rows.map(r => r.providerId));
+    return ids.size === rows.length && rows.every((r, i) => typeof r.providerId === "string" &&
+      r.providerId.length && (!i || rows[i - 1].totalUsd <= r.totalUsd));
+  };
+  if (!ranked(ranking) || ranking.length !== providers || providers < 2 ||
+      !Number.isSafeInteger(singleNodeProviders) || singleNodeProviders < 0 || singleNodeProviders > providers) return false;
+  if (query.gpus === 1 || query.placement === "single_node") {
+    return singleNode === null && singleNodeProviders === providers;
+  }
+  if (!singleNodeProviders) return singleNode === null && ranking.every(r => r.units > 1);
+  const alternatives = singleNode?.ranking;
+  if (!ranked(alternatives) || alternatives.length !== singleNodeProviders) return false;
+  const costs = new Map(ranking.map(row => [row.providerId, row.totalUsd]));
+  const solo = new Map(alternatives.map(row => [row.providerId, row.totalUsd]));
+  return ranking.every(r => r.units !== 1 || r.totalUsd === solo.get(r.providerId)) &&
+    alternatives.every(r => r.units === 1 && costs.has(r.providerId) && r.totalUsd >= costs.get(r.providerId)) &&
+    singleNode.premiumUsd === Number((alternatives[0].totalUsd - ranking[0].totalUsd).toFixed(6));
 }
 
 function dataCutoff(path, data) {
@@ -438,10 +485,12 @@ export function checkGpuPreview(endpoint, preview) {
     throw new Error("Missing or changed GPU edition. Inspect the free preview before paying.");
   }
   checkCutoff(endpoint, preview);
-  if (endpoint.pathname === "/api/gpu-prices" && (preview.comparisonAvailable !== true || !(preview.providers >= 2))) {
+  if (endpoint.pathname === "/api/gpu-prices" && (preview.comparisonAvailable !== true ||
+      !Number.isSafeInteger(preview.providers) || preview.providers < 2)) {
     throw new Error("Fewer than two matching GPU providers.");
   }
-  if (endpoint.pathname === "/api/gpu-prices" && !matchesGpuWorkload(endpoint, preview, preview.sample)) {
+  if (endpoint.pathname === "/api/gpu-prices" && (!matchesGpuWorkload(endpoint, preview, preview.sample) ||
+      preview.sample.length !== 1 || !validGpuCosts(preview, preview.sample))) {
     throw new Error("GPU preview does not match the requested workload.");
   }
   if (endpoint.pathname === "/api/gpu-prices" && !/^[a-f0-9]{64}$/.test(preview.comparisonSha256)) {
@@ -1113,10 +1162,13 @@ export function verifyGpuOffers(body, bytes) {
   if (feed.schema_version !== 2 || !Array.isArray(feed.offers) ||
       new Date(feed.exported_at).toISOString() !== body.pricesAsOf) throw new Error("GPU source revision mismatch.");
   const offers = new Map(feed.offers.map(p => [p.offer_id, p]));
-  const { gpus, hours, market } = body.query;
+  const { gpus, hours, market } = body.query ?? {};
   const rows = body.ranking ?? body.sample;
   const oneNode = body.singleNode?.ranking ?? [];
   if (!Array.isArray(rows) || !rows.length || !Array.isArray(oneNode)) throw new Error("No GPU rows to check.");
+  if (!body.query || !(body.ranking ? validGpuRanking(body) : validGpuRows(body.query, rows) && validGpuCosts(body, rows))) {
+    throw new Error("GPU rows do not match the workload, costs or provider counts.");
+  }
   for (const row of [...rows, ...oneNode]) {
     const p = offers.get(row.instance);
     if (!p || p.currency !== "USD" || p.pricing !== market || row.market !== market ||
@@ -1134,6 +1186,7 @@ export function verifyGpuOffers(body, bytes) {
         row.sourceUrl !== new URL(p.provider_url).href || row.confirmedAt !== new Date(p.checked_at).toISOString() ||
         row.region !== (p.regions.length === 1 ? p.regions[0].id : null) ||
         row.model !== model || row.vramGb !== p.vram_gb || row.unitGpus !== p.gpu_count ||
+        row.unit !== (p.gpu_count === 1 ? "per_gpu" : "per_node") ||
         row.usdPerGpuHour !== p.price_per_hour || row.unitUsdPerHour !== rate ||
         row.units !== units || row.billedGpus !== units * p.gpu_count ||
         row.totalUsd !== Number((units * rate * hours).toFixed(6))) throw new Error("GPU row differs from source or cost calculation.");
@@ -1793,6 +1846,8 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
     deliveryError ||= "GPU comparison does not match the requested workload";
   } else if (endpoint.pathname === "/api/gpu-prices" && !verifyGpuComparison(body, expectedComparison)) {
     deliveryError ||= "GPU comparison checksum differs from the preview";
+  } else if (endpoint.pathname === "/api/gpu-prices" && !validGpuRanking(body)) {
+    deliveryError ||= "GPU comparison has inconsistent rates, totals or provider rankings";
   } else if (endpoint.pathname === "/api/page-watch-30d" &&
       (typeof body.access?.token !== "string" || !/^[0-9a-f]{64}$/i.test(body.access.token))) {
     deliveryError ||= "Paid watch response has no valid access token";
