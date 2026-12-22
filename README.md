@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.33.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.34.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.33.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.34.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.33.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.34.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.33.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.34.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -351,6 +351,51 @@ the base64 at `result._meta["com.fetchdelta/page-source"]` privately.
 The CLI checks its length and SHA-256 against the signed observation.
 This is not a trusted timestamp or a signature from the upstream publisher.
 Headers, content type and JSON shape are not signed. Never execute the file.
+
+## Check a Public LEI Record
+
+Already know the 20-character Legal Entity Identifier? Compare the
+[public record](https://api.gleif.org/api/v1/lei-records/HWUPKR0MPOU8FGXBT394)
+with a second fetch before considering an optional signed copy. This command
+uses no wallet. It sends the public identifier to the registry and FetchDelta.
+Never pass private data. Use the record directly if all you need is a lookup.
+
+```sh
+npx --no-install fetchdelta check lei HWUPKR0MPOU8FGXBT394
+```
+
+Check that `record.lei` matches both `data.id` and `data.attributes.lei`,
+`previewMatched` is true and `quote.paid` is false. `entityStatus` and
+`registrationStatus` describe different things. Review `publishedAt` (data
+edition) and `lastUpdatedAt` (record update). The SHA-256 covers the complete
+decoded HTTP response bytes, including whitespace and edition metadata.
+**A different digest does not mean the business changed.** The client stops
+before quoting on different bytes, a missing record or unexpected structure.
+Negative control: changing the final digit must fail before network access:
+
+```sh
+npx --no-install fetchdelta check lei HWUPKR0MPOU8FGXBT395
+```
+
+Only if a signed copy is needed and the 0.002 USDC Base offer is approved,
+use the existing `pay resolve` with the exact `resolveArgs`, followed by
+`--request-sha256` with the approved `quote.requestSha256` and a new private
+`--receipt` path. Never drop a pin or automatically retry a payment. For
+HTTP without the client, use `includeSource=1` on both calls. The unsigned
+resolve must return 400 if you omit `sourceSha256` while keeping this flag.
+
+Audit a complete client receipt offline against the **independently retained**
+request digest, not a value from the receipt:
+
+```sh
+npx --no-install fetchdelta audit lei HWUPKR0MPOU8FGXBT394 --receipt private.json --request-sha256 "$approved_digest"
+```
+
+This checks the two FetchDelta signatures (observation and delivery), the
+requested URL, attached bytes and identifier. It is not a registry signature,
+identity check, current status, independent timestamp or proof of finality.
+Public LEI data are available free under [CC0](https://www.gleif.org/en/meta/lei-data-terms-of-use/).
+FetchDelta is independent, not affiliated with or endorsed by GLEIF or an LEI issuer.
 
 ## Independent Timestamps
 

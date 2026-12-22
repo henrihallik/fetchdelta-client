@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.33.0";
+export const CLIENT_VERSION = "0.34.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -726,6 +726,81 @@ export async function checkTablePin(endpoint, preview) {
   return checkPagePins(endpoint, preview);
 }
 
+function leiUrl(lei) {
+  // ISO 17442: the last two digits are check digits, not proof of issuance.
+  if (typeof lei === "string" && /^[A-Z0-9]{18}[0-9]{2}$/.test(lei)) {
+    const digits = lei.slice(0, 18).replace(/[A-Z]/g, c => String(c.charCodeAt(0) - 55));
+    if (Number(lei.slice(-2)) === 98 - Number(BigInt(digits + "00") % 97n)) {
+      return "https://api.gleif.org/api/v1/lei-records/" + lei;
+    }
+  }
+  throw Error("Expected one uppercase 20-character LEI with valid check digits.");
+}
+
+function leiRecord(lei, bytes) {
+  const invalid = () => { throw Error("Missing or unexpected public LEI record."); };
+  let doc;
+  try { doc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  catch { invalid(); }
+  const data = doc?.data, attr = data?.attributes;
+  const record = {
+    lei, legalName: attr?.entity?.legalName?.name, jurisdiction: attr?.entity?.jurisdiction,
+    entityStatus: attr?.entity?.status, registrationStatus: attr?.registration?.status,
+    publishedAt: doc?.meta?.goldenCopy?.publishDate, lastUpdatedAt: attr?.registration?.lastUpdateDate,
+  };
+  if (doc?.errors || data?.type !== "lei-records" || data.id !== lei || attr?.lei !== lei ||
+      Object.values(record).some(v => typeof v !== "string" || !v.trim() || v.length > 1024 ||
+        /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(v)) ||
+      ![record.publishedAt, record.lastUpdatedAt].every(t => Number.isFinite(Date.parse(t)))) invalid();
+  return record;
+}
+
+function leiArgs(url, digest) {
+  return [url, "--include-source", "--source-sha256", digest];
+}
+
+// The record itself is free. Only quote a signed copy of the exact bytes
+// read directly here. No server-supplied link, credentials or signing code.
+export async function checkLei(lei, { baseUrl = "https://fetchdelta.com", fetchImpl = fetch, maxUsdc, network } = {}) {
+  const sourceUrl = leiUrl(lei);
+  if (validateBaseUrl(baseUrl).origin !== "https://fetchdelta.com" || (network && network !== "eip155:8453")) {
+    throw Error("The LEI receipt verifier requires the FetchDelta Base mainnet offer.");
+  }
+  const response = await fetchImpl(sourceUrl, {
+    headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(15000),
+  });
+  if (response.status !== 200 || !response.body || response.redirected || response.headers.has("content-range") ||
+      !/^application\/(?:vnd\.api\+)?json(?:\s*;|$)/i.test(response.headers.get("content-type"))) {
+    await response.body?.cancel();
+    throw Error("Public LEI record unavailable: HTTP " + response.status);
+  }
+  const bytes = await boundedSource(response, sourceLimit, "LEI record exceeds 256 KiB.");
+  const record = leiRecord(lei, bytes);
+  const sourceSha256 = sha256(bytes);
+  const resolveArgs = leiArgs(sourceUrl, sourceSha256);
+  const quote = await preparePurchase(baseUrl, "resolve", resolveArgs, { fetchImpl, maxUsdc, network });
+  return { paid: false, record, sourceUrl, sourceSha256, sourceBytes: bytes.length, previewMatched: true,
+    resolveArgs, quote, scope: "Free public data. Optional FetchDelta signed copy, not registry endorsement or identity verification." };
+}
+
+export function auditLei(lei, receipt, expectedRequestSha256, { pagePublicKey, deliveryPublicKey } = {}) {
+  const sourceUrl = leiUrl(lei);
+  const { body, previewSourceSha256: digest } = receipt || {};
+  if (receipt?.includeSource !== true || !isHash(digest) || digest !== body?.sourceSha256 ||
+      !isHash(expectedRequestSha256) || expectedRequestSha256 !== requestSha256(
+        buildEndpoint("https://fetchdelta.com", "resolve", leiArgs(sourceUrl, digest)))) {
+    throw Error("LEI receipt does not match the approved request. Do not repurchase.");
+  }
+  const proof = auditPageObservation(body, sourceUrl, { trustedKey: pagePublicKey });
+  if (!proof.bundledSourceVerified) throw Error("No verified LEI source attachment. Do not repurchase.");
+  const delivery = auditDelivery(receipt, { trustedKey: deliveryPublicKey, expectedRequestSha256 });
+  if (delivery.path !== "/api/resolve" || delivery.status !== 200) throw Error("Unexpected LEI delivery. Do not repurchase.");
+  return { record: leiRecord(lei, Buffer.from(body.sourceBase64, "base64")), sourceUrl, sourceSha256: digest,
+    sourceBytes: proof.sourceBytes, fetchedAt: proof.fetchedAt, observationSha256: proof.observationSha256,
+    requestSha256: delivery.requestSha256, observationVerified: true, deliveryVerified: true, finalityChecked: false,
+    scope: "Signed FetchDelta statements about a saved record, not its current status or a registry signature." };
+}
+
 export function verifyMarkdown(page, expected) {
   return isHash(expected) && page?.markdownSha256 === expected && typeof page.markdown === "string" &&
     page.markdown.trim().length > 0 && sha256(page.markdown) === expected;
@@ -1032,14 +1107,18 @@ export async function auditGpu(body, fetchImpl = fetch) {
     await response.body?.cancel();
     throw new Error("GPU source unavailable: HTTP " + response.status);
   }
-  const bytes = new Uint8Array(file.bytes);
+  return verifyGpuOffers(body, await boundedSource(response, file.bytes, "GPU source larger than expected."));
+}
+
+async function boundedSource(response, limit, message) {
+  const bytes = new Uint8Array(limit);
   let offset = 0;
   for await (const chunk of response.body) {
-    if (offset + chunk.length > bytes.length) throw new Error("GPU source larger than expected.");
+    if (offset + chunk.length > bytes.length) throw new Error(message);
     bytes.set(chunk, offset);
     offset += chunk.length;
   }
-  return verifyGpuOffers(body, bytes.subarray(0, offset));
+  return bytes.subarray(0, offset);
 }
 
 export function decodeGpuArchive(body, expected = body?.edition) {
@@ -1888,6 +1967,8 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`FetchDelta client ${CLIENT_VERSION} (Node.js 22+)
   discover
   preview <url> [--include-source]
+  check lei <LEI> (free public record, byte comparison and unpaid resolve quote)
+  audit lei <LEI> --receipt <file> --request-sha256 <approved quote digest> (offline)
   preview market [--service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
   inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453]
     Unpaid JSON or PAYMENT-REQUIRED. Inspect offline; check sends only host to FetchDelta.
@@ -1966,6 +2047,21 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (mode === "check" && action === "lei") {
+      if (args.length !== 1) throw Error("Use check lei <LEI>.");
+      const result = await checkLei(args[0], { baseUrl, maxUsdc: process.env.MAX_PAYMENT_USDC || prices.resolve,
+        network: process.env.PAYMENT_NETWORK || "eip155:8453" });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    if (mode === "audit" && action === "lei") {
+      if (args.length !== 5 || args[1] !== "--receipt" || !args[2] || args[3] !== "--request-sha256" || !isHash(args[4])) {
+        throw Error("Use audit lei <LEI> --receipt <file> --request-sha256 <approved quote digest>.");
+      }
+      const bytes = await readBoundedFile(args[2], 1024 * 1024, "Expected one private LEI receipt up to 1 MiB.");
+      console.log(JSON.stringify(auditLei(args[0], JSON.parse(bytes.toString("utf8")), args[4]), null, 2));
+      return;
+    }
     if (mode === "audit" && action === "delivery") {
       const usage = "Use audit delivery --receipt <file> [--request-sha256 <hash>] [--sample].";
       if (args[0] !== "--receipt" || !args[1]) throw Error(usage);
