@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.35.1
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.35.2
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.35.1) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.35.2) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.35.1
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.35.2
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.35.1
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.35.2
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -211,13 +211,21 @@ npx --no-install fetchdelta pay data-qa --record record.json --edition <preview-
 npx --no-install fetchdelta audit data-qa --receipt qa.json
 ```
 
-The offline audit checks the saved preview against the delivered record hash, sources, findings and totals. No comparable fields means no sale. If you also have the original cards, supply every source with a SHA-256 (omit unavailable cards):
+The offline audit reconstructs the projected record from the findings and checks its digest, permitted card URLs, coverage, edition and totals against the saved preview. That alone cannot verify the verdicts. No comparable fields means no sale. If you also have the original cards, supply every source with a SHA-256 (omit unavailable cards):
 
 ```sh
 npx --no-install fetchdelta audit data-qa --receipt qa.json --a2a-card a2a.json --mcp-card mcp.json
 ```
 
-Use the exact decoded response bytes, at most 256 KiB per file, not reformatted JSON. The audit checks byte counts, digests and each cited value at its JSON pointer. It never follows receipt URLs, runs tools or retrieves files from a network. It cannot prove who published a card or that it is still current. A changed card is not reason to pay again.
+Use the exact decoded response bytes, at most 256 KiB per file, not reformatted JSON. With those files, the audit checks byte counts and digests, then recomputes every verdict and cited JSON pointer from the saved cards, including missing fields and matches beyond the four displayed examples. It never follows receipt URLs, runs tools or retrieves files from a network. It cannot prove who published a card or that it is still current. A changed card is not reason to pay again.
+
+Try the [synthetic receipt](https://fetchdelta.com/samples/data-qa.json), [A2A card](https://fetchdelta.com/samples/data-qa-a2a.json) and [MCP card](https://fetchdelta.com/samples/data-qa-mcp.json) without a wallet:
+
+```sh
+npx --no-install fetchdelta audit data-qa --receipt data-qa.json --a2a-card data-qa-a2a.json --mcp-card data-qa-mcp.json
+```
+
+Expect two matched cards, four matched pointers, three matches and one difference. Add a newline to a copy of the MCP card: the JSON is still valid, but the audit must reject the different bytes. This checks consistency, not a seller signature. For a real signed delivery use `audit delivery` separately with the previously approved request digest.
 
 `not_observed` means a label wasn't found literally, not a missing capability. `unknown` means insufficient evidence. A changed pin fails before settlement. Never sign a second authorization after an uncertain payment. If your external wallet retained the original proof, the server can replay a cached receipt for that exact proof and request within 24 hours. The CLI does not save signed proofs or retry automatically.
 

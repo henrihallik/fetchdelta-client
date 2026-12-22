@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.35.1";
+export const CLIENT_VERSION = "0.35.2";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -518,36 +518,42 @@ const sha256 = input => createHash("sha256").update(input).digest("hex");
 
 const isHash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
+const qaText = (s, n = 160) => typeof s === "string" && !!s.trim() && s.length <= n && !/[\x00-\x1f\x7f]/.test(s);
+
+function qaEndpoint(raw) {
+  if (!qaText(raw, 512) || !/^https:\/\/[^/\s?#\\][^\s?#\\]*$/.test(raw)) return null;
+  let url;
+  try { url = new URL(raw); } catch { return null; }
+  if (url.username || url.password || url.port || !/^[a-z0-9.-]+\.[a-z]{2,63}$/.test(url.hostname) ||
+      /\.(localhost|local|internal)$/.test(url.hostname) ||
+      url.hostname.split(".").some(s => !s || s.length > 63 || s.startsWith("-") || s.endsWith("-"))) return null;
+  return url.href;
+}
+
 // Project only public fields locally, before any network call. The same
 // fixed key order is used by the server to hash the normalized record.
 export function qaRequest(input) {
   const { record, edition } = input || {};
   const object = v => v && typeof v === "object" && !Array.isArray(v);
-  const text = (s, n = 160) => typeof s === "string" && s.trim() && s.length <= n && !/[\x00-\x1f\x7f]/.test(s);
-  if (!object(record) || !text(record.name) || !object(record.protocols) ||
+  if (!object(record) || !qaText(record.name) || !object(record.protocols) ||
       Object.keys(input).some(k => k !== "record" && k !== "edition") ||
       (edition !== undefined && !isHash(edition))) throw new Error("Invalid data-qa record or edition.");
   const protocols = {};
   for (const kind of ["a2a", "mcp"]) {
     const raw = record.protocols[kind];
     if (raw == null) continue;
-    const error = new Error("Expected public HTTPS card origins without credentials, queries or fragments.");
-    if (!text(raw, 512) || !/^https:\/\/[^/\s?#\\][^\s?#\\]*$/.test(raw)) throw error;
-    let url;
-    try { url = new URL(raw); } catch { throw error; }
-    if (url.username || url.password || url.port || !/^[a-z0-9.-]+\.[a-z]{2,63}$/.test(url.hostname) ||
-        /\.(localhost|local|internal)$/.test(url.hostname) ||
-        url.hostname.split(".").some(s => !s || s.length > 63 || s.startsWith("-") || s.endsWith("-"))) throw error;
-    protocols[kind] = url.href;
+    const url = qaEndpoint(raw);
+    if (!url) throw new Error("Expected public HTTPS card origins without credentials, queries or fragments.");
+    protocols[kind] = url;
   }
   const skills = record.skills ?? [];
   if (!Object.keys(protocols).length || !Array.isArray(skills) || skills.length > 32 ||
-      !skills.every(v => text(v, 96)) || !object(record.profile ?? {})) throw new Error("Invalid record fields.");
+      !skills.every(v => qaText(v, 96)) || !object(record.profile ?? {})) throw new Error("Invalid record fields.");
   const profile = {};
   for (const key of ["mcp_server", "mcp_version"]) {
     const value = record.profile?.[key];
     if (value == null) continue;
-    if (!text(value)) throw new Error("Invalid MCP field.");
+    if (!qaText(value)) throw new Error("Invalid MCP field.");
     profile[key] = value;
   }
   const body = { record: { name: record.name, protocols, skills: [...new Set(skills)], profile } };
@@ -658,21 +664,55 @@ export async function previewQa(baseUrl, input, fetchImpl = fetch) {
   return readJsonResponse(await fetchImpl(endpoint, { ...qaInit(qaRequest(input)), signal: AbortSignal.timeout(30000) }));
 }
 
+const qaLegacyPath = "/.well-known/mcp.json";
+
+function qaSourcePaths(kind, endpoint) {
+  const { pathname, origin } = new URL(endpoint);
+  if (kind === "a2a") return [origin + "/.well-known/agent-card.json", origin + "/.well-known/agent.json"];
+  if (!/^\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._~-]*$/.test(pathname)) return [];
+  const prefix = pathname.replace(/\/$/, "");
+  const paths = [origin + prefix + "/server-card"];
+  if (prefix === "/mcp") paths.push(origin + "/.well-known/mcp/server-card.json");
+  return [...paths, origin + qaLegacyPath];
+}
+
+function validQaSources({ protocols }, sources) {
+  const kinds = Object.keys(protocols);
+  if (!Array.isArray(sources) || !sources.some(s => isHash(s?.sha256))) return false;
+  // An MCP-only row can acquire one linked A2A card on the same origin
+  // after scoped lookup failed. The saved card must also name that transport.
+  const linked = !protocols.a2a && protocols.mcp && sources.length === 2;
+  if (linked) {
+    if (sources[0]?.sha256 && sources[0].url !== new URL(qaLegacyPath, protocols.mcp).href) return false;
+    if (!isHash(sources[1]?.sha256)) return false;
+    kinds.push("a2a");
+  }
+  return sources.length === kinds.length && kinds.every((kind, i) => {
+    const source = sources[i];
+    if (source?.kind !== kind || source.relatedTo !== (linked && i === 1 ? "mcp" : undefined)) return false;
+    const paths = qaSourcePaths(kind, protocols[kind] ?? protocols.mcp);
+    if (isHash(source.sha256)) return paths.includes(source.url) && !("attempts" in source) &&
+      !("reason" in source) && Number.isInteger(source.bytes) && source.bytes > 0 && source.bytes <= 262144;
+    const attempts = source.attempts;
+    if ("sha256" in source || "url" in source || "bytes" in source || !Array.isArray(attempts)) return false;
+    if (!paths.length) return !linked && !attempts.length && source.reason === "unsupported-path";
+    if (!attempts.length || attempts.length > paths.length || attempts[0]?.url !== paths[0]) return false;
+    return attempts.every((attempt, j) => {
+      const legacy = kind === "mcp" && attempt?.url === paths.at(-1);
+      if (legacy) return j === attempts.length - 1 &&
+        attempts.slice(0, j).every(a => [404, 405, 406, 410].includes(a.status));
+      return attempt?.url === paths[j] && (!j || [404, 410].includes(attempts[j - 1].status)) &&
+        (!linked || [404, 405, 406, 410].includes(attempt.status));
+    });
+  });
+}
+
 export function pinQa(body, preview) {
   const recordSha256 = sha256(JSON.stringify(body.record));
   const kinds = Object.keys(body.record.protocols);
   const fields = ["name", ...kinds.map(k => "protocols." + k),
     ...Object.keys(body.record.profile || {}).map(k => "profile." + k)];
   const skillCount = body.record.skills?.length || 0;
-  const sources = preview?.sources;
-  if (Array.isArray(sources) && kinds.length === 1 && kinds[0] === "mcp" &&
-      sources.length === 2 && (!sources[0]?.sha256 || (isHash(sources[0].sha256) &&
-        sources[0].url === new URL("/.well-known/mcp.json", body.record.protocols.mcp).href)) &&
-      sources[1]?.relatedTo === "mcp" &&
-      isHash(sources[1].sha256) && ["/.well-known/agent-card.json", "/.well-known/agent.json"]
-        .some(path => sources[1].url === new URL(path, body.record.protocols.mcp).href)) {
-    kinds.push("a2a");
-  }
   if (!isHash(preview?.edition) || preview.recordSha256 !== recordSha256 ||
       !Number.isSafeInteger(preview.comparable) || preview.comparable < 1 ||
       preview.fields !== fields.length + skillCount || preview.fields < preview.comparable ||
@@ -681,8 +721,7 @@ export function pinQa(body, preview) {
       !Number.isInteger(preview.comparableSkills) || preview.comparableSkills < 0 || preview.comparableSkills > skillCount ||
       preview.comparableFields.length + preview.comparableSkills !== preview.comparable ||
       (body.edition && preview.edition !== body.edition) || !Number.isInteger(preview.remainingToday) ||
-      preview.remainingToday < 1 || !Array.isArray(preview.sources) || preview.sources.length !== kinds.length ||
-      !preview.sources.some(s => isHash(s?.sha256)) || !preview.sources.every((s, i) => s?.kind === kinds[i])) {
+      preview.remainingToday < 1 || !validQaSources(body.record, preview.sources)) {
     throw new Error("Record, availability or card edition does not match preview. No payment attempted.");
   }
   if (!body.edition && !preview.sources.every(s => isHash(s.sha256))) {
@@ -693,18 +732,40 @@ export function pinQa(body, preview) {
     comparableFields: [...preview.comparableFields], comparableSkills: preview.comparableSkills };
 }
 
-export function verifyQaReport(body, pin) {
+// Rebuild the public projection from ordered findings, never treating a
+// field supplied in a report as an object key or a path to follow.
+function qaReportRecord({ findings, recordSha256 }) {
+  if (!Array.isArray(findings) || findings.length < 2 || findings.length > 37) return null;
+  let i = 0;
+  const take = field => findings[i]?.field === field ? findings[i++].expected : undefined;
+  const name = take("name");
+  const protocols = { a2a: take("protocols.a2a"), mcp: take("protocols.mcp") };
+  const profile = { mcp_server: take("profile.mcp_server"), mcp_version: take("profile.mcp_version") };
+  const skills = [];
+  for (let j = 0, n = findings.length - i; j < n; j++) skills.push(take("skills[" + j + "]"));
+  try {
+    const { record } = qaRequest({ record: { name, protocols, profile, skills } });
+    if (findings.length !== 1 + Object.keys(record.protocols).length + Object.keys(record.profile).length + record.skills.length ||
+        Object.keys(record.protocols).some(k => record.protocols[k] !== protocols[k]) ||
+        sha256(JSON.stringify(record)) !== recordSha256) return null;
+    return record;
+  } catch { return null; }
+}
+
+function verifiedQaRecord(body, pin) {
   if (body?.product !== "data-qa" || !isHash(pin?.edition) || !isHash(pin.recordSha256) ||
       body.edition !== pin.edition || body.recordSha256 !== pin.recordSha256 ||
-      !Array.isArray(body.sources) || !body.sources.some(s => isHash(s?.sha256)) ||
+      !Array.isArray(body.sources) || body.sources.length > 2 ||
       !Array.isArray(body.findings) || !body.findings.length || body.findings.length !== pin.fields ||
-      sha256(JSON.stringify([body.recordSha256, body.sources, body.findings])) !== pin.edition) return false;
+      sha256(JSON.stringify([body.recordSha256, body.sources, body.findings])) !== pin.edition) return null;
+  const record = qaReportRecord(body);
+  if (!record || !validQaSources(record, body.sources)) return null;
   const counts = { match: 0, different: 0, unknown: 0, not_observed: 0 };
   const fields = [];
   let skills = 0;
   for (const row of body.findings) {
     if (typeof row?.field !== "string" || typeof row.state !== "string" ||
-        !Object.hasOwn(counts, row.state) || !Array.isArray(row.evidence)) return false;
+        !Object.hasOwn(counts, row.state) || !Array.isArray(row.evidence)) return null;
     counts[row.state]++;
     if (row.state === "match" || row.state === "different") {
       if (row.field.startsWith("skills[")) skills++;
@@ -713,42 +774,127 @@ export function verifyQaReport(body, pin) {
   }
   // Older receipts only pinned the complete report hash, not the coverage summary.
   if ((pin.comparableFields !== undefined || pin.comparableSkills !== undefined) &&
-      (pin.comparableSkills !== skills || JSON.stringify(pin.comparableFields) !== JSON.stringify(fields))) return false;
-  return Object.keys(counts).every(state => body.totals?.[state] === counts[state]);
+      (pin.comparableSkills !== skills || JSON.stringify(pin.comparableFields) !== JSON.stringify(fields))) return null;
+  return Object.keys(counts).every(state => body.totals?.[state] === counts[state]) ? record : null;
 }
 
-// Never fetch receipt URLs or use them as paths. Evidence names only
-// fixed keys and array indices, a restricted subset of JSON Pointer.
+export function verifyQaReport(body, pin) {
+  return !!verifiedQaRecord(body, pin);
+}
+
+// Replay the comparison independently from bounded local files. Generate the
+// evidence paths from the card structure; never follow URLs or receipt paths.
+const qaName = value => value.trim().normalize("NFC").toLowerCase().replace(/\s+/gu, " ");
+const qaSkill = value => qaName(value).replace(/[\s_-]+/gu, "-");
+
+function qaCardEvidence(source, doc, endpoint) {
+  const { kind: card } = source;
+  const legacy = card === "mcp" && source.url !== qaSourcePaths(card, endpoint)[0];
+  const nested = legacy && doc && !Object.hasOwn(doc, "remotes");
+  const info = nested ? doc.serverInfo : doc;
+  const prefix = nested ? "/serverInfo" : "";
+  const invalid = () => { throw new Error("Unsupported or unrelated " + card + " evidence. Do not repurchase."); };
+  if (!qaText(info?.name)) invalid();
+  const ref = (pointer, value) => ({ card, pointer, value });
+  const names = [ref(prefix + "/name", info.name)], versions = [], urls = [], skills = new Map();
+  let completeUrls = true, completeSkills = true;
+  const addUrl = (pointer, value, relative = false) => {
+    const href = relative && qaText(value, 512) && /^\/(?!\/)[A-Za-z0-9._~/-]*$/.test(value)
+      ? new URL(endpoint).origin + value : qaEndpoint(value);
+    if (href) urls.push({ ...ref(pointer, value), href });
+    else completeUrls = false;
+  };
+  if (card === "a2a") {
+    if (!Array.isArray(doc.skills) || doc.skills.length > 512) invalid();
+    if (doc.url != null) addUrl("/url", doc.url);
+    for (const key of ["supportedInterfaces", "additionalInterfaces"]) {
+      const entries = doc[key] ?? [];
+      if (!Array.isArray(entries) || entries.length > 32) invalid();
+      entries.forEach((v, i) => addUrl("/" + key + "/" + i + "/url", v?.url));
+    }
+    doc.skills.forEach((skill, i) => {
+      if (!qaText(skill?.id)) { completeSkills = false; return; }
+      const add = (path, value) => {
+        if (qaText(value) && !skills.has(qaSkill(value))) skills.set(qaSkill(value), ref("/skills/" + i + "/" + path, value));
+      };
+      add("id", skill.id);
+      add("name", skill.name);
+      if (Array.isArray(skill.tags)) {
+        if (skill.tags.length > 32) completeSkills = false;
+        skill.tags.slice(0, 32).forEach((tag, j) => add("tags/" + j, tag));
+      }
+    });
+  } else {
+    if (qaText(info.title)) names.push(ref(prefix + "/title", info.title));
+    if (qaText(info.version)) versions.push(ref(prefix + "/version", info.version));
+    const transports = nested ? [doc.transport] : doc.remotes;
+    if (!Array.isArray(transports) || transports.length > 32) invalid();
+    transports.forEach((remote, i) => {
+      if (!["streamable-http", "sse"].includes(remote?.type)) completeUrls = false;
+      else if (nested) addUrl("/transport/endpoint", remote.endpoint, true);
+      else addUrl("/remotes/" + i + "/url", remote.url);
+    });
+  }
+  if (!urls.length || ((legacy || source.relatedTo) && !urls.some(row => row.href === endpoint)) ||
+      (legacy && new URL(source.url).pathname === qaLegacyPath && doc.mcp != null && qaEndpoint(doc.mcp) !== endpoint)) invalid();
+  return { names, versions, urls, skills, completeUrls, completeSkills };
+}
+
+function checkQaFindings(findings, docs, allCards) {
+  const a2a = docs.get("a2a"), mcp = docs.get("mcp");
+  let matchedPointers = 0;
+  for (const { field, expected, state, evidence, more } of findings) {
+    let entries, hit, fallback;
+    if (field.startsWith("skills[")) {
+      hit = a2a?.skills.get(qaSkill(expected));
+      entries = [];
+      fallback = a2a?.completeSkills ? "not_observed" : "unknown";
+    } else {
+      let complete = true;
+      if (field.startsWith("protocols.")) {
+        const card = docs.get(field.slice("protocols.".length));
+        entries = card?.urls ?? [];
+        hit = entries.find(row => row.href === expected);
+        complete = card?.completeUrls;
+      } else if (field === "profile.mcp_version") {
+        entries = mcp?.versions ?? [];
+        hit = entries.find(row => row.value === expected);
+      } else {
+        const name = field === "name";
+        entries = name ? [...(a2a?.names ?? []), ...(mcp?.names ?? [])] : (mcp?.names.slice(0, 1) ?? []);
+        hit = entries.find(row => qaName(row.value) === qaName(expected));
+        complete = !name || allCards;
+      }
+      fallback = complete && entries.length ? "different" : "unknown";
+    }
+    const refs = hit ? [hit] : entries.slice(0, 4);
+    if (state !== (hit ? "match" : fallback) || more !== (!hit && entries.length > 4 ? entries.length - 4 : undefined) ||
+        evidence.length !== refs.length || refs.some(({ card, pointer, value }, i) =>
+          evidence[i]?.card !== card || evidence[i].pointer !== pointer || evidence[i].value !== value)) {
+      throw new Error("Verdict or evidence differs from the saved cards. Do not repurchase.");
+    }
+    matchedPointers += refs.length;
+  }
+  return matchedPointers;
+}
+
 export function auditQaEvidence(body, pin, cards) {
-  if (!verifyQaReport(body, pin)) throw new Error("Invalid card comparison. Do not repurchase.");
+  const record = verifiedQaRecord(body, pin);
+  if (!record) throw new Error("Invalid card comparison. Do not repurchase.");
   const docs = new Map();
   for (const source of body.sources) {
     if (!source.sha256) continue;
     const kind = source.kind;
-    if (!["a2a", "mcp"].includes(kind) || docs.has(kind)) throw new Error("Invalid card source.");
     const bytes = cards?.[kind];
-    if (!(bytes instanceof Uint8Array) || bytes.length > 262144 || bytes.length !== source.bytes ||
+    if (!(bytes instanceof Uint8Array) || bytes.length !== source.bytes ||
         sha256(bytes) !== source.sha256) throw new Error("Missing or different " + kind + " card bytes. Do not repurchase.");
-    try { docs.set(kind, JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))); }
+    let doc;
+    try { doc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
     catch { throw new Error("Invalid card JSON."); }
+    docs.set(kind, qaCardEvidence(source, doc, record.protocols[kind] ?? record.protocols.mcp));
   }
   if (Object.keys(cards).some(key => !docs.has(key))) throw new Error("Unexpected card file.");
-  let matchedPointers = 0;
-  for (const { evidence, state } of body.findings) {
-    if (!evidence.length && ["match", "different"].includes(state)) throw new Error("Missing evidence.");
-    for (const row of evidence) {
-      const { card, pointer, value } = row || {};
-      let actual = docs.get(card);
-      if (typeof value !== "string" || typeof pointer !== "string" ||
-          !/^(?:\/(?:[A-Za-z]+|0|[1-9][0-9]{0,3})){1,6}$/.test(pointer)) throw new Error("Invalid evidence pointer.");
-      for (const part of pointer.slice(1).split("/")) {
-        if (!actual || typeof actual !== "object" || !Object.hasOwn(actual, part)) throw new Error("Missing evidence path.");
-        actual = actual[part];
-      }
-      if (actual !== value) throw new Error("Evidence differs from the saved card. Do not repurchase.");
-      matchedPointers++;
-    }
-  }
+  const matchedPointers = checkQaFindings(body.findings, docs, docs.size === body.sources.length);
   return { matchedCards: [...docs.keys()], matchedPointers };
 }
 
