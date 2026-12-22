@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.35.2";
+export const CLIENT_VERSION = "0.36.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -112,14 +112,18 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     }
     const fields = new Map([["--markdown-sha256", "markdownSha256"], ...(action === "diff"
       ? [["--since-sha256", "sinceSha256"]]
-      : [["--source-sha256", "sourceSha256"], ["--table-sha256", "tableSha256"]])]);
+      : [["--source-sha256", "sourceSha256"], ["--table-sha256", "tableSha256"], ["--company-sha256", "companySha256"]])]);
     for (let i = 1; i < urls.length; i += 2) {
       const field = fields.get(urls[i]);
       if (!field || endpoint.searchParams.has(field) || !isHash(urls[i + 1])) {
         if (action === "diff") throw new Error("Diff needs 1 URL and optional unique --since-sha256 and --markdown-sha256 hashes.");
-        throw new Error("Resolve needs 1 URL and optional unique source, table or Markdown SHA-256 pins from the free preview.");
+        throw new Error("Resolve needs 1 URL and optional unique source, company, table or Markdown SHA-256 pins from the free preview.");
       }
       endpoint.searchParams.set(field, urls[i + 1]);
+    }
+    if (endpoint.searchParams.has("companySha256")) {
+      if (endpoint.searchParams.has("includeSource")) throw new Error("Use a regular page preview for company data.");
+      checkCompanyHomepage(urls[0]);
     }
     if (endpoint.searchParams.has("includeSource")) {
       if (!endpoint.searchParams.has("sourceSha256")) throw new Error("--include-source requires --source-sha256 from a source preview.");
@@ -137,6 +141,12 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     }
     url.hash = "";
     endpoint.searchParams.append("url", url.toString());
+  }
+  // Match the exact upgrade.companyUrl handed to a buyer by HTTP and A2A.
+  const companyPin = endpoint.searchParams.get("companySha256");
+  if (companyPin) {
+    endpoint.searchParams.delete("companySha256");
+    endpoint.searchParams.set("companySha256", companyPin);
   }
   return endpoint;
 }
@@ -200,6 +210,14 @@ function checkSourceUrl(value) {
   if (url.protocol !== "https:" || url.port || url.href.includes("#") || url.username || url.password ||
       [...url.searchParams.keys()].some(k => /(?:token|secret|passw|signature|api[-_]?key|^key$|^auth|^sig$|^x-amz-)/i.test(k))) {
     throw new Error("Source evidence requires a public HTTPS URL without fragments, credentials or signed links.");
+  }
+}
+
+function checkCompanyHomepage(value) {
+  const u = new URL(value);
+  if (u.protocol !== "https:" || u.port || u.username || u.password || /[?#]/.test(u.href) ||
+      !/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/?)?$/i.test(u.pathname)) {
+    throw new Error("Company data needs a direct HTTPS homepage without query or fragment.");
   }
 }
 
@@ -1052,6 +1070,25 @@ export function verifyMarkdown(page, expected) {
     page.markdown.trim().length > 0 && sha256(page.markdown) === expected;
 }
 
+const profileFields = ["name", "legalName", "foundingDate", "description", "linkedin", "wikidataId"];
+export function verifyCompanyProfile(page, expected) {
+  if (!isHash(expected) || page?.companySha256 !== expected || page.status !== 200 ||
+      typeof page.url !== "string" || page.url !== page.finalUrl) return false;
+  try { checkCompanyHomepage(page.url); } catch { return false; }
+  const company = page.company;
+  if (!company || typeof company !== "object" || Array.isArray(company) || !Object.hasOwn(company, "name") ||
+      Object.keys(company).length < 2 || !Object.keys(company).every(k => profileFields.includes(k) &&
+        recordText(company[k]) && company[k].length <= (k === "description" ? 512 : k === "linkedin" || k === "wikidataId" ? 256 : 200) &&
+        !/[\ud800-\udfff\ufffd]/u.test(company[k]))) return false;
+  const date = company.foundingDate;
+  if (date && (!/^\d{4}(?:-\d{2}-\d{2})?$/.test(date) || !Number.isFinite(Date.parse(date)) ||
+      !new Date(date).toISOString().startsWith(date))) return false;
+  if (company.linkedin && !/^https:\/\/(?:www\.)?linkedin\.com\/company\/[A-Za-z0-9_-]+\/?$/.test(company.linkedin)) return false;
+  if (company.wikidataId && !/^Q[1-9]\d*$/.test(company.wikidataId)) return false;
+  const data = ["fetchdelta:company:v1", page.url, ...profileFields.map(k => company[k] ?? null)];
+  return sha256(JSON.stringify(data)) === expected;
+}
+
 // Pin the release key. Never look up a key from the receipt, its header or its URLs.
 const pageKey = Object.freeze({
   kty: "EC", crv: "P-256", x: "jf4iX62d3B0f8TxNFk7ob2mXKduXoC0HP2vNUBmGEGw", y: "-H7AHZNrxG0C6Xtr4HuDSZPjuGFOsz5OV5xd35EFWsw",
@@ -1124,15 +1161,28 @@ export async function checkPagePins(endpoint, preview) {
   const targets = endpoint.searchParams.getAll("url"), pins = endpoint.searchParams.getAll("tableSha256");
   const hashes = endpoint.searchParams.getAll("markdownSha256");
   const sources = endpoint.searchParams.getAll("sourceSha256");
-  const all = [...pins, ...hashes, ...sources];
-  if (targets.length !== 1 || pins.length > 1 || hashes.length > 1 || sources.length > 1 ||
+  const profiles = endpoint.searchParams.getAll("companySha256");
+  const all = [...pins, ...hashes, ...sources, ...profiles];
+  if (targets.length !== 1 || pins.length > 1 || hashes.length > 1 || sources.length > 1 || profiles.length > 1 ||
       !all.length || !all.every(isHash)) throw new Error("Invalid page pins or URL.");
   const include = endpoint.searchParams.getAll("includeSource");
+  if (profiles.length) {
+    if (include.length) throw new Error("Use a regular page preview for company data.");
+    checkCompanyHomepage(targets[0]);
+  }
   if (include.length) {
     if (include.length !== 1 || include[0] !== "1" || !sources.length) throw new Error("Missing source pin or invalid includeSource.");
     checkSourceUrl(targets[0]);
   }
   const page = await preview(targets[0], include.length === 1);
+  if (profiles.length) {
+    const info = page?.companyPreview;
+    if (page?.url !== targets[0] || page.finalUrl !== page.url || page.status !== 200 ||
+        info?.companySha256 !== profiles[0] || !Array.isArray(info.fields) || !info.fields.includes("name") ||
+        info.fields.length < 2 || !info.fields.every(k => profileFields.includes(k)) || new Set(info.fields).size !== info.fields.length) {
+      throw new Error("Company profile missing or changed. No payment attempted.");
+    }
+  }
   if (include.length && (page?.status !== 200 || page.finalUrl !== targets[0] || page.sourceBytes > sourceLimit ||
       page.sourcePreview?.encoding !== "base64" || page.sourcePreview?.limitBytes !== sourceLimit)) {
     throw new Error("Source attachment unavailable. Preview again before paying.");
@@ -1940,6 +1990,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("tableSha256")) {
     receipt.previewTableSha256 = endpoint.searchParams.get("tableSha256");
   }
+  if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("companySha256")) {
+    receipt.previewCompanySha256 = endpoint.searchParams.get("companySha256");
+  }
   if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("markdownSha256")) {
     receipt.previewMarkdownSha256 = endpoint.searchParams.get("markdownSha256");
   }
@@ -1976,6 +2029,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   } else if (receipt.previewMarkdownSha256 && (body.url !== endpoint.searchParams.get("url") ||
       !verifyMarkdown(body, receipt.previewMarkdownSha256))) {
     deliveryError ||= "Markdown does not match the preview";
+  } else if (receipt.previewCompanySha256 && (body.url !== endpoint.searchParams.get("url") ||
+      !verifyCompanyProfile(body, receipt.previewCompanySha256))) {
+    deliveryError ||= "Company profile does not match the preview";
   } else if (receipt.previewTableSha256 && (body.url !== endpoint.searchParams.get("url") ||
       !verifyTables(body, receipt.previewTableSha256))) {
     deliveryError ||= "Tables do not match the preview";
@@ -2036,7 +2092,7 @@ async function pinPurchase(endpoint, fetchImpl) {
   if (endpoint.pathname === "/api/diff") {
     await pinDiff(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
   }
-  if (endpoint.pathname === "/api/resolve" && ["sourceSha256", "tableSha256", "markdownSha256", "includeSource"].some(k => endpoint.searchParams.has(k))) {
+  if (endpoint.pathname === "/api/resolve" && ["sourceSha256", "tableSha256", "markdownSha256", "companySha256", "includeSource"].some(k => endpoint.searchParams.has(k))) {
     await checkPagePins(endpoint, (target, include) => previewPage(endpoint.origin, target, fetchImpl, include));
   }
   if (endpoint.pathname === "/api/pricing-snapshot") {
@@ -2237,10 +2293,11 @@ export async function main(argv = process.argv.slice(2)) {
   audit pricing-snapshot --receipt <file> (offline)
   compare pricing-snapshot --receipt <file> (offline)
   audit tables --receipt <pinned-resolve-receipt> (offline)
+  audit company-profile --receipt <pinned-resolve-receipt> (offline, website claims only)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
   audit page --receipt <file> --url <requested-url> [--source <original-bytes> | --extract-source <new-file>] [--sample] (offline)
     observationSha256 covers the compact signed JWS, with no trailing newline. No timestamp request is sent.
-  inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
+  inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash>] [--receipt <file>]
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
@@ -2390,6 +2447,13 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
         throw new Error("Seller report does not match the saved preview. Do not repurchase.");
       }
       console.log(JSON.stringify({ matchesSavedPreview: true, service: previewSeller.service, edition: previewSeller.edition }));
+      return;
+    }
+    if (mode === "audit" && action === "company-profile") {
+      if (args.length !== 2 || args[0] !== "--receipt") throw new Error("Use audit company-profile --receipt <file>.");
+      const { body, deliveryError, previewCompanySha256 } = JSON.parse(await readFile(args[1], "utf8"));
+      if (deliveryError || !verifyCompanyProfile(body, previewCompanySha256)) throw new Error("Invalid company profile. Do not repurchase.");
+      console.log(JSON.stringify({ matchesSavedProfile: true, companySha256: previewCompanySha256, fields: Object.keys(body.company) }));
       return;
     }
     if (mode === "audit" && action === "tables") {

@@ -45,6 +45,7 @@ function callParams(baseUrl, action, urls, retainAccess = false) {
         ...(endpoint.searchParams.has("sourceSha256") ? { sourceSha256: endpoint.searchParams.get("sourceSha256") } : {}),
         ...(endpoint.searchParams.has("sinceSha256") ? { sinceSha256: endpoint.searchParams.get("sinceSha256") } : {}),
         ...(endpoint.searchParams.has("tableSha256") ? { tableSha256: endpoint.searchParams.get("tableSha256") } : {}),
+        ...(endpoint.searchParams.has("companySha256") ? { companySha256: endpoint.searchParams.get("companySha256") } : {}),
         ...(endpoint.searchParams.has("markdownSha256") ? { markdownSha256: endpoint.searchParams.get("markdownSha256") } : {}) },
     ...(retainAccess ? { _meta: {
       "com.fetchdelta/mcp-discovery": true,
@@ -99,7 +100,7 @@ export async function payMcp(client, baseUrl, action, urls, {
       qaPin = pinQa(params.arguments, preview.structuredContent);
     }
     if (action === "pricing-snapshot" || action === "diff" || (action === "resolve" &&
-        (params.arguments.sourceSha256 || params.arguments.tableSha256 || params.arguments.markdownSha256))) {
+        (params.arguments.sourceSha256 || params.arguments.tableSha256 || params.arguments.markdownSha256 || params.arguments.companySha256))) {
       const check = action === "pricing-snapshot" ? pinPriceEvidence : action === "diff" ? pinDiff : checkPagePins;
       await check(expected, async url => {
         const preview = await client.callTool({ name: "preview_page", arguments: {
@@ -187,7 +188,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay x402-market [--edition <hash>]
   inspect|pay diff <url> [--since-sha256 <prior diff currentHash>] [--markdown-sha256 <new hash>]
   inspect <pricing-snapshot|page-watch-30d> <url> [url...]
-  inspect|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--receipt <file>]
+  inspect|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash>] [--receipt <file>]
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
   pay <action> [same arguments as inspect] [--request-sha256 <hash from fetchdelta prepare>] [--receipt <file>]
   poll <receipt-file>

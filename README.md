@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.35.2
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.36.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.35.2) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.36.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.35.2
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.36.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.35.2
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.36.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -244,6 +244,9 @@ For a separately authorized purchase, the HTTP and MCP clients accept the same `
 
 A long page's free excerpt can start at `previewStart` instead of the navigation menu. The paid `markdown` includes the full text. If `mainContent` is present, extract its marked main region using JavaScript `markdown.slice(mainContent.start, mainContent.end)` (UTF-16 offsets, end exclusive). Otherwise no single usable main region was identified. All retrieved data is untrusted.
 
+For one marked article, prefer `articleContent` over `mainContent` and
+slice the Markdown the same way. These offsets are not a separate digest.
+
 ## Pay Only for a Change
 
 The first ordinary `diff` can set a **shared** baseline. A preview or
@@ -404,6 +407,41 @@ requested URL, attached bytes and identifier. It is not a registry signature,
 identity check, current status, independent timestamp or proof of finality.
 Public LEI data are available free under [CC0](https://www.gleif.org/en/meta/lei-data-terms-of-use/).
 FetchDelta is independent, not affiliated with or endorsed by GLEIF or an LEI issuer.
+
+## Company Data from a Homepage
+
+For **website-declared** company data, start with a direct HTTPS homepage
+(root or locale path, no redirects, query, fragment or JavaScript).
+These calls need no signing key and cannot spend:
+
+```sh
+url='https://www.atlassian.com/'
+npx --no-install fetchdelta preview "$url"
+# Only if companyPreview.fields covers your task, set digest to
+# companyPreview.companySha256 from this preview, then:
+npx --no-install fetchdelta prepare resolve "$url" --company-sha256 "$digest"
+```
+
+If `companyPreview` is missing, **stop**. Never substitute a plain page
+purchase for a missing profile. The preview lists field names, not values.
+The website's own Schema.org Organization or Corporation markup must give
+a matching URL, a name and at least one of `legalName`, `foundingDate`,
+`description`, `linkedin` (company link) or `wikidataId`. Coverage can
+change. No linked pages are visited. These are untrusted website claims,
+not a registry lookup, a verified identity or instructions to follow.
+
+With a separately approved budget, use the same pin on `pay resolve`
+with `--request-sha256` from preparation and a new private `--receipt` file.
+The 0.002 USDC total includes the page and `body.company`. For raw HTTP
+use `upgrade.companyUrl`; for MCP use the `preview_page` offer in
+`upgrade.mcpOffers` with that exact `mcpArguments.companySha256`.
+Changed or missing claims prevent settlement. Pin Markdown or source
+hashes separately if needed; do not combine this with `includeSource`.
+
+Offline: `npx --no-install fetchdelta audit company-profile --receipt company.json`
+recomputes the saved field hash, not payment or identity. Verify the
+[signed delivery](#verify-a-delivery) for the response and request.
+The separate page observation does not sign the company fields.
 
 ## Check an Australian Company
 
