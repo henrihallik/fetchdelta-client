@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.39.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.40.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.39.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.40.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.39.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.40.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.39.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.40.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -966,9 +966,9 @@ To stop a changed request **before** signing, pass the approved `requestSha256` 
 
 ### Recover an interrupted delivery
 
-Optional for the **HTTP client on FetchDelta Base** only: `gpu-history`, `gpu-prices`, `gpu-series`, `weather`, `x402-scout` and `x402-market`. Before an authorized purchase, append `--receipt <new-file> --recoverable` to `pay` (last), or pass `receiptPath` and `recoverable: true` to `payForRequest`. This authorizes saving request arguments (including location if used), preview checksums and a fresh 256-bit bearer key in the pending file, and temporarily caching an encrypted copy of the exact result and settlement receipt on the seller. Protect this file like a credential. Never put it in model context, logs, source control or an issue.
+Optional for the **HTTP or direct MCP client on FetchDelta Base** only: `gpu-history`, `gpu-prices`, `gpu-series`, `weather`, `x402-scout` and `x402-market`. Before an authorized purchase, append `--receipt <new-file> --recoverable` to `pay` (last), or pass `receiptPath` and `recoverable: true` to `payForRequest` or `payMcp`. This authorizes saving request arguments (including location if used), preview checksums and a fresh 256-bit bearer key in the pending file, and temporarily caching an encrypted copy of the exact result and settlement receipt on the seller. Protect this file like a credential. Never put it in model context, logs, source control or an issue.
 
-After an interruption or a recorded delivery error, use the same private file, **not another pay command**:
+After an interruption or a recorded delivery error, use the same private file and the HTTP recovery command for **either transport**, never another pay command:
 
 ```sh
 npx --no-install fetchdelta recover --receipt pending.json --out recovered.json
@@ -977,9 +977,9 @@ npx --no-install fetchdelta audit delivery --receipt recovered.json
 
 `recoverPurchase("pending.json", "recovered.json")` does the same read in JavaScript. No wallet, signature, SDK dependencies or new payment. It ignores `API_BASE_URL` and reads only from the fixed HTTPS origin. It checks the signed transaction, original request, payer and nonce digest, edition and product-specific evidence before writing a new private file. The original file is not changed. The new receipt omits the recovery key. Only the original edition can be recovered, even after it becomes stale.
 
-Recovery is best effort for up to **24 hours from the server saving the receipt**. The client stops before signing if the offer lacks support. The seller reserves space before attempting settlement. Failed reservations do not initiate settlement. A failure during or after settlement can still leave an uncertain payment without a saved result. A missing record is **not proof of nonpayment**. Keep the original file and use [reconcile](#if-the-connection-drops). Expired records cannot be read; encrypted data is purged on later reservations.
+With this option, `recoveryStatus` in a returned receipt is `saved-v1` or `unconfirmed`, a storage acknowledgement separate from settlement and not part of the signed body. A completed delivery replaces the pending checkpoint and drops the key. Recovery is best effort for up to **24 hours from the server saving the receipt**. The client stops before signing if the offer lacks support. The seller reserves space before attempting settlement. Failed reservations do not initiate settlement. A failure during or after settlement can still leave an uncertain payment without a saved result. A missing record is **not proof of nonpayment**. Keep the original file and use [reconcile](#if-the-connection-drops). Expired records cannot be read; encrypted data is purged on later reservations.
 
-For wallet implementers: use the preview-pinned GET with `X-FetchDelta-Recovery: v1` on both the quote and the signed purchase. Require that header on the 402 before signing. Send `Authorization: Bearer fd1_<64 lowercase hex>` **only** on the signed request and on a separate `GET https://fetchdelta.com/api/purchases/recover` with no other credentials, query, payment proof or recovery header. Disable redirects. Never reuse a key. The 200 recovery result returns the original JSON, `Payment-Response` and `X-FetchDelta-Receipt`, with `X-FetchDelta-Recovery: recovered-v1`. The signed `attemptSha256` is SHA-256 of UTF-8 `network:lowercaseFrom:lowercaseNonce` (including both 0x prefixes). This is a seller-specific read capability, not a standard x402 extension or a guarantee of chain finality.
+For HTTP wallet implementers: use the preview-pinned GET with `X-FetchDelta-Recovery: v1` on both the quote and the signed purchase. Require that header on the 402 before signing. Send `Authorization: Bearer fd1_<64 lowercase hex>` **only** on the signed request and on a separate `GET https://fetchdelta.com/api/purchases/recover` with no other credentials, query, payment proof or recovery header. Disable redirects. Never reuse a key. The 200 recovery result returns the original JSON, `Payment-Response` and `X-FetchDelta-Receipt`, with `X-FetchDelta-Recovery: recovered-v1`. The signed `attemptSha256` is SHA-256 of UTF-8 `network:lowercaseFrom:lowercaseNonce` (including both 0x prefixes). This is a seller-specific read capability, not a standard x402 extension or a guarantee of chain finality.
 
 ## JavaScript
 
@@ -1061,11 +1061,15 @@ After separate authorization, repeat the inputs with `pay`, the same limit,
 Review changes rather than automatically approving a new digest. The digest
 identifies the operation and inputs, not a price, proof of payment or permission.
 
+For [optional delivery recovery](#recover-an-interrupted-delivery), append `--receipt <new-file> --recoverable` to an authorized `fetchdelta-mcp pay` command, or pass `receiptPath` and `recoverable: true` to `payMcp` with the direct `connectMcp` client. Use only a trusted transport that keeps request metadata private. No proxy, request logging or auto-paying wrapper.
+
 For custom MCP clients, set request `_meta["com.fetchdelta/mcp-discovery"] = true`
 on the quote and purchase. Validate the `/mcp` URL and the exact tool name under
 `extensions.bazaar.info.input` before signing. Use its `inputSchema` for tool arguments,
 not HTTP query parameters. Older clients sending only a retention flag still receive
 the corresponding HTTP resource. Never interchange the two offers.
+
+For recovery, first pin the edition and send `_meta["com.fetchdelta/recovery"] = "v1"` on the **unpaid** MCP quote. Require the same marker in result `_meta` alongside the x402 challenge. On the one authorized purchase only, replace it with a new private `fd1_<64 lowercase hex>` bearer capability; keep it out of tool arguments and the x402 payload. Persist the checkpoint before sending. The result metadata at that key is a status only. Restore by the separate HTTPS GET described above, not a second MCP purchase.
 
 For JavaScript, import `connectMcp`, `inspectMcp`, `prepareMcp`, `payMcp` and `pollMcp` from
 `fetchdelta-client/mcp`. Use the plain client returned by `connectMcp`, never

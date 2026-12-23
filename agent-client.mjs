@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.39.0";
+export const CLIENT_VERSION = "0.40.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -2279,6 +2279,27 @@ export async function preparePurchase(baseUrl, action, args = [], {
   };
 }
 
+export function checkRecoveryOptions(endpoint, { recoverable = false, receiptPath, network }) {
+  if (typeof recoverable !== "boolean" || (recoverable && (!receiptPath || endpoint.origin !== recoveryOrigin ||
+      endpoint.hash || (network ?? "eip155:8453") !== "eip155:8453" ||
+      !recoverableActions.some(action => PRODUCTS[action].path === endpoint.pathname)))) {
+    throw Error("Recovery needs a GPU, weather or market purchase on FetchDelta Base with --receipt.");
+  }
+}
+
+// Both transports recover the same pinned HTTP result. No payment, tool
+// metadata or signer belongs in the private recovery parameters.
+export function newRecovery(endpoint, expectedComparison) {
+  const args = [...endpoint.searchParams].flatMap(([k, v]) => ["--" + k, v]);
+  const recovery = { key: randomBytes(32).toString("hex"), args, expectedComparison };
+  const rebuilt = buildEndpoint(recoveryOrigin, endpoint.pathname.slice(5), args);
+  if (!isHash(endpoint.searchParams.get("edition")) || args.length > 32 ||
+      requestSha256(rebuilt) !== requestSha256(endpoint) || Buffer.byteLength(JSON.stringify(recovery)) > 8192) {
+    throw Error("Invalid recovery parameters. No payment attempted.");
+  }
+  return recovery;
+}
+
 export async function payForRequest(endpoint, {
   signer, privateKey, maxUsdc, network, fetchImpl = fetch, receiptPath, input, expectedRequestSha256,
   recoverable = false,
@@ -2286,11 +2307,7 @@ export async function payForRequest(endpoint, {
   if (!signer && !privateKey) throw new Error("An authorized signer or privateKey is required for pay mode.");
   endpoint = validateBaseUrl(endpoint);
   if (!Object.values(PRODUCTS).some(p => p.path === endpoint.pathname)) throw new Error("Unknown paid operation.");
-  if (typeof recoverable !== "boolean" || (recoverable && (!receiptPath || endpoint.origin !== recoveryOrigin ||
-      endpoint.hash || (network ?? "eip155:8453") !== "eip155:8453" ||
-      !recoverableActions.some(action => PRODUCTS[action].path === endpoint.pathname)))) {
-    throw Error("Recovery needs an HTTP GPU, weather or market purchase on FetchDelta Base with --receipt.");
-  }
+  checkRecoveryOptions(endpoint, { recoverable, receiptPath, network });
   if (endpoint.searchParams.has("includeSource") && !receiptPath) throw new Error("Source purchases require a private receipt file.");
   if (endpoint.pathname === "/api/page-watch-30d" && endpoint.searchParams.has("productSha256") && !receiptPath) {
     throw new Error("Product watches require a private receipt file.");
@@ -2301,16 +2318,7 @@ export async function payForRequest(endpoint, {
   const qaPin = qa && pinQa(requestBody, await previewQa(endpoint.origin, requestBody, fetchImpl));
   const expectedComparison = !qa && await pinPurchase(endpoint, fetchImpl);
   checkRequestPin(endpoint, qaPin, expectedRequestSha256);
-  const recovery = recoverable ? {
-    key: randomBytes(32).toString("hex"), args: [...endpoint.searchParams].flatMap(([k, v]) => ["--" + k, v]),
-    expectedComparison,
-  } : undefined;
-  if (recovery) {
-    const rebuilt = buildEndpoint(recoveryOrigin, endpoint.pathname.slice(5), recovery.args);
-    if (requestSha256(rebuilt) !== requestSha256(endpoint) || Buffer.byteLength(JSON.stringify(recovery)) > 8192) {
-      throw Error("Invalid recovery parameters. No payment attempted.");
-    }
-  }
+  const recovery = recoverable ? newRecovery(endpoint, expectedComparison) : undefined;
   const file = await reserveReceipt(receiptPath, recovery);
   try {
     const wallet = await createBuyer(endpoint, { signer, privateKey, maxUsdc, network, qaPin }, false, file);
@@ -2348,7 +2356,9 @@ export async function payForRequest(endpoint, {
     const body = await response.json().catch(() => null);
     if (recovery && !body) throw Error("Delivery interrupted. Keep the pending file and use recover. Do not repurchase.");
     const deliveryJws = response.headers.get("X-FetchDelta-Receipt");
-    return await finishPurchase(endpoint, { status: response.status, payment, body, deliveryJws }, file,
+    const receipt = { status: response.status, payment, body, deliveryJws };
+    if (recovery) receipt.recoveryStatus = response.headers.get(recoveryHeader) === "saved-v1" ? "saved-v1" : "unconfirmed";
+    return await finishPurchase(endpoint, receipt, file,
       response.ok ? undefined : "Delivery returned HTTP " + response.status, expectedComparison, qaPin);
   } finally {
     await file?.close();
@@ -2461,7 +2471,7 @@ export async function main(argv = process.argv.slice(2)) {
   prepare <action> [same arguments as inspect] (unpaid, checked URL and amount)
   reconcile <private-receipt-file> <rpc-transaction-receipt-file> (offline, no finality check)
   pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>] [--recoverable]
-  --recoverable (last, HTTP only): GPU, weather or market on FetchDelta Base. Requires --receipt.
+  --recoverable (last): GPU, weather or market on FetchDelta Base. Requires --receipt.
   recover --receipt <pending-file> --out <new-file> (up to 24h, no wallet or new payment)
   poll <receipt-file>
 

@@ -4,10 +4,13 @@ import { pathToFileURL } from "node:url";
 import {
   buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview, checkWatchPoll,
   CLIENT_VERSION, checkRequestPin, checkSellerHost, createBuyer, finishPurchase, marketPreviewArgs, pinPriceEvidence,
+  checkRecoveryOptions, newRecovery,
   pagePreviewArgs, pinDiff, pinQa, prices, purchaseArgs, qaRequest, quoteChecker, readQaRecord, reserveReceipt, unpackGpu,
 } from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
+const recoveryMeta = "com.fetchdelta/recovery";
+const directOrigins = new WeakMap();
 
 export async function connectMcp(baseUrl = "https://fetchdelta.com", fetchImpl = fetch) {
   const endpoint = buildEndpoint(baseUrl, "resolve", ["https://example.com"]);
@@ -27,6 +30,7 @@ export async function connectMcp(baseUrl = "https://fetchdelta.com", fetchImpl =
   });
   try {
     await client.connect(transport, { timeout: 30000 });
+    directOrigins.set(client, endpoint.origin);
     return client;
   } catch (error) {
     await client.close();
@@ -62,7 +66,11 @@ export async function inspectMcp(client, baseUrl, action, urls) {
 }
 
 async function quoteMcp(client, params) {
+  const recovering = params._meta?.[recoveryMeta] === "v1";
   const result = await client.callTool(params);
+  if (recovering && result._meta?.[recoveryMeta] !== "v1") {
+    throw Error("No recoverable offer. No payment attempted.");
+  }
   const body = result.structuredContent;
   if (result.isError && body?.x402Version === 2 && Array.isArray(body.accepts)) {
     return { status: 402, paymentRequired: body };
@@ -132,25 +140,42 @@ export async function prepareMcp(client, baseUrl, action, urls = [], {
 }
 
 export async function payMcp(client, baseUrl, action, urls, {
-  signer, privateKey, maxUsdc = prices[action], network, receiptPath, expectedRequestSha256,
+  signer, privateKey, maxUsdc = prices[action], network, receiptPath, expectedRequestSha256, recoverable = false,
 } = {}) {
   let receiptFile;
   try {
     if (!signer && !privateKey) throw new Error("An authorized signer or privateKey is required for pay mode.");
     const expected = buildEndpoint(baseUrl, action, action === "data-qa" ? [] : urls);
+    checkRecoveryOptions(expected, { recoverable, receiptPath, network });
+    if (recoverable && directOrigins.get(client) !== expected.origin) {
+      throw Error("Recovery requires a direct connectMcp client on FetchDelta. No payment attempted.");
+    }
     if (action === "gpu-history" && !receiptPath) throw new Error("Dataset purchases require a private receipt file.");
     if (expected.searchParams.has("includeSource") && !receiptPath) throw new Error("Source purchases require a private receipt file.");
     if (action === "page-watch-30d" && !receiptPath) throw new Error("Watch purchases require a private receipt file.");
     const { params, qaPin, expectedComparison } = await pinMcp(client, baseUrl, action, urls, expected);
     checkRequestPin(expected, qaPin, expectedRequestSha256);
-    receiptFile = await reserveReceipt(receiptPath);
+    const recovery = recoverable ? newRecovery(expected, expectedComparison) : undefined;
+    if (recovery) params._meta[recoveryMeta] = "v1";
+    receiptFile = await reserveReceipt(receiptPath, recovery);
     const wallet = await createBuyer(expected, { signer, privateKey, maxUsdc, network, qaPin }, true, receiptFile);
     const quote = await quoteMcp(client, structuredClone(params));
     checkPaymentResource(expected, quote.paymentRequired, true);
     const payload = await wallet.createPaymentPayload(quote.paymentRequired);
     params._meta["x402/payment"] = payload;
-    // Exactly one signed attempt. A lost response must not trigger a new purchase.
-    const result = await client.callTool(params, undefined, { timeout: 90000 });
+    if (recovery) {
+      if (!receiptFile.authorization?.recoverable) throw Error("Missing recovery checkpoint. Do not retry.");
+      params._meta[recoveryMeta] = "fd1_" + recovery.key;
+    }
+    // Exactly one signed attempt. Never propagate transport errors that
+    // could include private request metadata or a payment authorization.
+    let result;
+    try {
+      result = await client.callTool(params, undefined, { timeout: 90000 });
+    } catch (error) {
+      if (!recovery) throw error;
+      throw Error("Delivery interrupted. Keep the pending file and use recover. Do not repurchase.");
+    }
     const payment = result._meta?.["x402/payment-response"];
     const structured = result.structuredContent;
     const valid = structured && typeof structured === "object" && !Array.isArray(structured);
@@ -159,6 +184,7 @@ export async function payMcp(client, baseUrl, action, urls, {
     const receipt = { status: result._meta?.["com.fetchdelta/http-status"] ?? 200,
       deliveryJws: result._meta?.["com.fetchdelta/receipt"] ?? null, payment,
       body: { ...body, ...(access ? { access } : {}) } };
+    if (recovery) receipt.recoveryStatus = result._meta?.[recoveryMeta] === "saved-v1" ? "saved-v1" : "unconfirmed";
     if (params.arguments.includeSource) receipt.body.sourceBase64 = result._meta?.["com.fetchdelta/page-source"];
     if (action === "gpu-history") {
       body.archive = { ...body.archive };
@@ -213,7 +239,9 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash> | --product-sha256 <hash>] [--receipt <file>]
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
   prepare <action> [same arguments as inspect] (unpaid, checked MCP tool, arguments and amount)
-  pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>]
+  pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>] [--recoverable]
+  --recoverable requires a private receipt; only GPU, weather and market on FetchDelta Base.
+  If interrupted, use fetchdelta recover --receipt <pending-file> --out <new-file>. Do not repurchase.
   poll <receipt-file>
 
 Only pay can sign. Watch purchases require --receipt; tokens are never printed.
@@ -249,13 +277,16 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       if (!action || args.length) throw new Error("Use poll <receipt-file>.");
       result = await pollMcp(client, JSON.parse(await readFile(action, "utf8")), baseUrl);
     } else {
+      const recoverable = mode === "pay" && args.at(-1) === "--recoverable";
+      if (recoverable) args.pop();
+      if (args.includes("--recoverable")) throw Error("Use --recoverable only once, last on an eligible MCP pay command.");
       const { urls: options, receiptPath, expectedRequestSha256 } = purchaseArgs(mode, args);
       const urls = action === "data-qa" ? await readQaRecord(options) : options;
       const limits = { maxUsdc: process.env.MAX_PAYMENT_USDC || prices[action], network: process.env.PAYMENT_NETWORK || "eip155:8453" };
       if (mode === "inspect") result = await inspectMcp(client, baseUrl, action, urls);
       else if (mode === "prepare") result = await prepareMcp(client, baseUrl, action, urls, limits);
       else result = await payMcp(client, baseUrl, action, urls, {
-        ...limits, privateKey: process.env.EVM_PRIVATE_KEY, receiptPath, expectedRequestSha256,
+        ...limits, privateKey: process.env.EVM_PRIVATE_KEY, receiptPath, expectedRequestSha256, recoverable,
       });
     }
     console.log(JSON.stringify(result, null, 2));
