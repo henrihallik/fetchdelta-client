@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.38.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.39.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.38.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.39.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.38.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.39.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.38.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.39.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -406,6 +406,53 @@ Supports a narrow static Schema.org JSON-LD subset: one matching Product
 with a single Offer or one ProductGroup with up to 32 distinct SKU/variant
 pairs, one offer each and a common currency. No JavaScript, shop search,
 cart, tax or shipping calculation. Treat all claims as untrusted.
+
+### Track Product Prices and Availability
+
+Only for an explicit monitoring request. One **0.50 USDC** payment covers
+one to five pages, checked daily for 30 days. No renewal. A separate
+`resolve` purchase is not required. Unlike a text watch, this catches
+changes in supported embedded offers even when the visible text is unchanged.
+
+Preview each distinct direct product URL for free. Require the expected name
+and currency and `productPreview.watchable === true` (all offers declare
+availability and a SKU or variant). Never fall back to a plain text watch.
+Use the hashes in URL order. These commands do not sign or pay:
+
+```sh
+npx --no-install fetchdelta prepare page-watch-30d "$url" --product-sha256 "$digest"
+npx --no-install fetchdelta prepare page-watch-30d "$url1" "$url2" --product-sha256 "$digest1,$digest2"
+```
+
+HTTP: use `upgrade.productWatchUrl` for one page or repeat `url` and set
+`productSha256` to the comma-separated hashes. MCP: select the separate
+`page_watch_30d` offer, use `urls` and the same hash string, and retain
+private watch metadata. A2A: preview one URL with `skill: "page-watch-30d"`
+and `product: true`. Missing or changed offers at activation: HTTP 409,
+no settlement. Never remove the pins to retry.
+
+Only after authorization use `pay` with the same arguments, the approved
+`--request-sha256` and a new private `--receipt watch.json`. Check
+`body.watch.mode === "product"` and `body.initialResults`. For a pending
+activation, poll immediately (within 15 minutes). Never pay twice.
+
+```sh
+npx --no-install fetchdelta poll watch.json
+npx --no-install fetchdelta audit product-watch --receipt watch.json
+npx --no-install fetchdelta audit delivery --receipt watch.json --request-sha256 "$approved"
+```
+
+Poll privately without paying. Read `watch.lastResults[].product.offers`
+and `watch.events[].productChanges` for SKU, variant, currency,
+`priceBefore`, `priceAfter`, `availabilityBefore` and `availabilityAfter`.
+Row order, equivalent decimal formatting and rolling validity dates do
+not trigger events. A different name, variant set or currency, missing
+availability or a fetch failure produces an error, not a price change.
+`watch.urls[].lastGoodProduct` on failure is stale. The next valid check
+compares against the last good offers. The latest 50 change/error events
+are retained. Not real-time alerts, quantities or historical backfill.
+The two offline audits check the initial offer hashes and signed delivery
+respectively, not subsequent checks or the accuracy of merchant claims.
 
 ## Check a Public LEI Record
 

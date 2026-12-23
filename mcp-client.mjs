@@ -2,7 +2,7 @@
 import { readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import {
-  buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview,
+  buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview, checkWatchPoll,
   CLIENT_VERSION, checkRequestPin, checkSellerHost, createBuyer, finishPurchase, marketPreviewArgs, pinPriceEvidence,
   pagePreviewArgs, pinDiff, pinQa, prices, purchaseArgs, qaRequest, quoteChecker, readQaRecord, reserveReceipt, unpackGpu,
 } from "./agent-client.mjs";
@@ -92,7 +92,7 @@ async function pinMcp(client, baseUrl, action, urls, expected) {
     if (preview.isError) throw new Error("Card preview unavailable. No payment attempted.");
     qaPin = pinQa(params.arguments, preview.structuredContent);
   }
-  if (action === "pricing-snapshot" || action === "diff" || (action === "resolve" &&
+  if (action === "pricing-snapshot" || action === "diff" || (action === "page-watch-30d" && params.arguments.productSha256) || (action === "resolve" &&
       (params.arguments.sourceSha256 || params.arguments.tableSha256 || params.arguments.markdownSha256 ||
        params.arguments.companySha256 || params.arguments.productSha256))) {
     const check = action === "pricing-snapshot" ? pinPriceEvidence : action === "diff" ? pinDiff : checkPagePins;
@@ -184,7 +184,7 @@ export async function pollMcp(client, receipt, baseUrl) {
     name: "poll_watch", arguments: { id: match[1] }, _meta: { "com.fetchdelta/watch-token": token },
   });
   if (result.isError) throw new Error(result.structuredContent?.error || "Watch poll failed.");
-  return result.structuredContent;
+  return checkWatchPoll(receipt, result.structuredContent);
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -209,6 +209,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay x402-market [--edition <hash>]
   inspect|pay diff <url> [--since-sha256 <prior diff currentHash>] [--markdown-sha256 <new hash>]
   inspect <pricing-snapshot|page-watch-30d> <url> [url...]
+  inspect page-watch-30d <url> [url...] --product-sha256 <hash[,hash...]>
   inspect|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash> | --product-sha256 <hash>] [--receipt <file>]
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
   prepare <action> [same arguments as inspect] (unpaid, checked MCP tool, arguments and amount)

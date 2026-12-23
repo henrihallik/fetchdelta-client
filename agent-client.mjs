@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.38.0";
+export const CLIENT_VERSION = "0.39.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -103,6 +103,13 @@ export function buildEndpoint(baseUrl, action, urls = []) {
       throw new Error("A service selects its own category.");
     }
     return endpoint;
+  }
+  if (action === "page-watch-30d" && Array.isArray(urls) && urls.includes("--product-sha256")) {
+    if (urls.indexOf("--product-sha256") !== urls.length - 2) throw new Error("Put --product-sha256 and its list after all URLs.");
+    const list = urls.at(-1);
+    urls = urls.slice(0, -2);
+    productWatchPins(urls, list);
+    endpoint.searchParams.set("productSha256", list);
   }
   if ((action === "resolve" || action === "diff") && Array.isArray(urls) && urls.length > 1) {
     if (action === "resolve" && urls.includes("--include-source")) {
@@ -1204,12 +1211,39 @@ function sourceMatches(page, expected, url) {
     Number.isInteger(page.status) && page.status >= 200 && page.status < 300;
 }
 
+function productWatchPins(targets, list) {
+  const hashes = typeof list === "string" ? list.split(",") : [];
+  if (!targets.length || targets.length > 5 || new Set(targets).size !== targets.length ||
+      hashes.length !== targets.length || !hashes.every(isHash)) {
+    throw new Error("Use one comma-separated product hash per distinct URL in order.");
+  }
+  for (const target of targets) checkProductUrl(target);
+  return hashes;
+}
+
+function checkProductPreview(page, target, pin, watch = false) {
+  const info = page?.productPreview;
+  if (page?.url !== target || page.finalUrl !== page.url || page.status !== 200 ||
+      info?.productSha256 !== pin || !offerLabel(info.name) || !currencyCode(info.currency) ||
+      !Number.isInteger(info.count) || info.count < 1 || info.count > 32 ||
+      !Number.isInteger(info.availabilityCount) || info.availabilityCount < 0 || info.availabilityCount > info.count ||
+      (watch && (info.watchable !== true || info.availabilityCount !== info.count))) {
+    throw new Error("Product offers missing or changed. No payment attempted.");
+  }
+}
+
 export async function checkPagePins(endpoint, preview) {
   const targets = endpoint.searchParams.getAll("url"), pins = endpoint.searchParams.getAll("tableSha256");
   const hashes = endpoint.searchParams.getAll("markdownSha256");
   const sources = endpoint.searchParams.getAll("sourceSha256");
   const profiles = endpoint.searchParams.getAll("companySha256");
   const products = endpoint.searchParams.getAll("productSha256");
+  if (endpoint.pathname === "/api/page-watch-30d") {
+    if (products.length !== 1 || endpoint.searchParams.size !== targets.length + 1) throw new Error("Invalid product watch parameters.");
+    const list = productWatchPins(targets, products[0]);
+    for (const [i, url] of targets.entries()) checkProductPreview(await preview(url, false), url, list[i], true);
+    return;
+  }
   const all = [...pins, ...hashes, ...sources, ...profiles, ...products];
   if (targets.length !== 1 || pins.length > 1 || hashes.length > 1 || sources.length > 1 || profiles.length > 1 || products.length > 1 ||
       !all.length || !all.every(isHash)) throw new Error("Invalid page pins or URL.");
@@ -1224,15 +1258,7 @@ export async function checkPagePins(endpoint, preview) {
     checkSourceUrl(targets[0]);
   }
   const page = await preview(targets[0], include.length === 1);
-  if (products.length) {
-    const info = page?.productPreview;
-    if (page?.url !== targets[0] || page.finalUrl !== page.url || page.status !== 200 ||
-        info?.productSha256 !== products[0] || !offerLabel(info.name) || !currencyCode(info.currency) ||
-        !Number.isInteger(info.count) || info.count < 1 || info.count > 32 ||
-        !Number.isInteger(info.availabilityCount) || info.availabilityCount < 0 || info.availabilityCount > info.count) {
-      throw new Error("Product offers missing or changed. No payment attempted.");
-    }
-  }
+  if (products.length) checkProductPreview(page, targets[0], products[0]);
   if (profiles.length) {
     const info = page?.companyPreview;
     if (page?.url !== targets[0] || page.finalUrl !== page.url || page.status !== 200 ||
@@ -1759,11 +1785,11 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
       (resource !== expected.href && resource !== new URL(expected.pathname, expected.origin).href)) {
     throw new Error("Payment resource does not match the requested API operation.");
   }
-  if (expected.pathname === "/api/diff" || (expected.pathname === "/api/resolve" && expected.searchParams.has("productSha256"))) {
+  if (expected.pathname === "/api/diff" || expected.searchParams.has("productSha256")) {
     const schema = mcp ? input?.inputSchema :
       paymentRequired.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams;
     if (expected.searchParams.has("productSha256") && schema?.properties?.productSha256?.type !== "string") {
-      throw new Error("Resolve quote does not advertise product offer checks. No payment attempted.");
+      throw new Error("Quote does not advertise product offer checks. No payment attempted.");
     }
     for (const key of ["sinceSha256", "markdownSha256"]) {
       if (expected.searchParams.has(key) && schema?.properties?.[key]?.type !== "string") {
@@ -2025,6 +2051,38 @@ export async function createBuyer(endpoint, { signer, privateKey, maxUsdc, netwo
 
 // A successful settlement and a usable result are separate facts. Preserve
 // the private receipt even if the returned edition, archive or token is bad.
+function validWatchProduct(row, url, pin) {
+  return verifyProductOffers({ ...row, url, finalUrl: url, status: 200 }, pin) &&
+    row.product.offers.every(o => o.availability && (o.variant || o.sku));
+}
+
+export function verifyProductWatch({ body, previewProductWatch: pins }) {
+  const { watch, initialResults } = body || {};
+  return watch?.mode === "product" && ["active", "pending"].includes(watch.status) && watch.cadence === "daily" &&
+    watch.durationDays === 30 && Array.isArray(pins) && pins.length > 0 && pins.length <= 5 &&
+    Array.isArray(initialResults) && initialResults.length === pins.length &&
+    Array.isArray(watch.urls) && watch.urls.length === pins.length && pins.every((pin, i) => {
+      const row = initialResults[i];
+      return pin?.url === watch.urls[i] && row?.url === pin.url && row.ok === true && row.baselineCreated === true &&
+        row.hasChanges === false && validWatchProduct(row, pin.url, pin.productSha256);
+    });
+}
+
+export function checkWatchPoll(receipt, status) {
+  if (!receipt.previewProductWatch && receipt.body.watch.mode !== "product") return status;
+  const { watch } = status || {}, saved = receipt.body.watch;
+  if (!verifyProductWatch(receipt) || watch?.id !== saved.id || watch.mode !== "product" ||
+      !Array.isArray(watch.urls) || watch.urls.length !== saved.urls.length ||
+      !Array.isArray(watch.lastResults) || watch.lastResults.length !== saved.urls.length ||
+      !saved.urls.every((url, i) => {
+        const row = watch.lastResults[i], item = watch.urls[i];
+        if (row?.url !== url || item?.url !== url || typeof row.ok !== "boolean") return false;
+        const result = row.ok ? row : item.lastGoodProduct;
+        return validWatchProduct(result, url, result?.productSha256);
+      })) throw new Error("Invalid product watch status. Keep the receipt and do not repurchase.");
+  return status;
+}
+
 export async function finishPurchase(endpoint, receipt, file, deliveryError, expectedComparison, qaPin, authorization = file?.authorization) {
   const { payment, body } = receipt;
   const tx = payment?.transaction;
@@ -2056,6 +2114,11 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   }
   if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("productSha256")) {
     receipt.previewProductSha256 = endpoint.searchParams.get("productSha256");
+  }
+  if (endpoint.pathname === "/api/page-watch-30d" && endpoint.searchParams.has("productSha256")) {
+    const pins = endpoint.searchParams.get("productSha256").split(",");
+    receipt.previewProductWatch = endpoint.searchParams.getAll("url").map((url, i) => ({ url, productSha256: pins[i] }));
+    if (!verifyProductWatch(receipt)) deliveryError ||= "Product watch does not match previewed offers";
   }
   if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("markdownSha256")) {
     receipt.previewMarkdownSha256 = endpoint.searchParams.get("markdownSha256");
@@ -2159,7 +2222,8 @@ async function pinPurchase(endpoint, fetchImpl) {
   if (endpoint.pathname === "/api/diff") {
     await pinDiff(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
   }
-  if (endpoint.pathname === "/api/resolve" && ["sourceSha256", "tableSha256", "markdownSha256", "companySha256", "productSha256", "includeSource"].some(k => endpoint.searchParams.has(k))) {
+  if ((endpoint.pathname === "/api/page-watch-30d" && endpoint.searchParams.has("productSha256")) ||
+      (endpoint.pathname === "/api/resolve" && ["sourceSha256", "tableSha256", "markdownSha256", "companySha256", "productSha256", "includeSource"].some(k => endpoint.searchParams.has(k)))) {
     await checkPagePins(endpoint, (target, include) => previewPage(endpoint.origin, target, fetchImpl, include));
   }
   if (endpoint.pathname === "/api/pricing-snapshot") {
@@ -2228,6 +2292,9 @@ export async function payForRequest(endpoint, {
     throw Error("Recovery needs an HTTP GPU, weather or market purchase on FetchDelta Base with --receipt.");
   }
   if (endpoint.searchParams.has("includeSource") && !receiptPath) throw new Error("Source purchases require a private receipt file.");
+  if (endpoint.pathname === "/api/page-watch-30d" && endpoint.searchParams.has("productSha256") && !receiptPath) {
+    throw new Error("Product watches require a private receipt file.");
+  }
   const qa = endpoint.pathname === PRODUCTS["data-qa"].path;
   if (qa && (endpoint.search || endpoint.hash) || !qa && input !== undefined) throw new Error("Unexpected payment parameters.");
   const requestBody = qa ? qaRequest(input) : undefined;
@@ -2343,7 +2410,7 @@ export async function pollWatch(receipt, baseUrl, fetchImpl = fetch) {
     headers: { accept: "application/json", authorization: `Bearer ${token}` },
     redirect: "error", signal: AbortSignal.timeout(30000),
   });
-  return readJsonResponse(response);
+  return checkWatchPoll(receipt, await readJsonResponse(response));
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -2373,6 +2440,7 @@ export async function main(argv = process.argv.slice(2)) {
   audit tables --receipt <pinned-resolve-receipt> (offline)
   audit company-profile --receipt <pinned-resolve-receipt> (offline, website claims only)
   audit product-offers --receipt <pinned-resolve-receipt> (offline, page-declared prices only)
+  audit product-watch --receipt <private-watch-receipt> (offline, initial offers only)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
   audit page --receipt <file> --url <requested-url> [--source <original-bytes> | --extract-source <new-file>] [--sample] (offline)
     observationSha256 covers the compact signed JWS, with no trailing newline. No timestamp request is sent.
@@ -2389,6 +2457,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay x402-market [--edition <hash>]
   inspect|prepare|pay diff <url> [--since-sha256 <prior diff currentHash>] [--markdown-sha256 <new hash>]
   inspect <pricing-snapshot|page-watch-30d> <url> [url...]
+  inspect page-watch-30d <url> [url...] --product-sha256 <hash[,hash...]>
   prepare <action> [same arguments as inspect] (unpaid, checked URL and amount)
   reconcile <private-receipt-file> <rpc-transaction-receipt-file> (offline, no finality check)
   pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>] [--recoverable]
@@ -2526,6 +2595,14 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
         throw new Error("Seller report does not match the saved preview. Do not repurchase.");
       }
       console.log(JSON.stringify({ matchesSavedPreview: true, service: previewSeller.service, edition: previewSeller.edition }));
+      return;
+    }
+    if (mode === "audit" && action === "product-watch") {
+      if (args.length !== 2 || args[0] !== "--receipt") throw new Error("Use audit product-watch --receipt <file>.");
+      const receipt = JSON.parse(await readFile(args[1], "utf8"));
+      if (receipt.deliveryError || !verifyProductWatch(receipt)) throw new Error("Invalid product watch. Do not repurchase.");
+      console.log(JSON.stringify({ matchesSavedOffers: true, pages: receipt.previewProductWatch.length,
+        offers: receipt.body.initialResults.reduce((n, row) => n + row.product.offers.length, 0) }));
       return;
     }
     if (mode === "audit" && action === "product-offers") {
