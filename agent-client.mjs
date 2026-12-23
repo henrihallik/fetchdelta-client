@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.36.0";
+export const CLIENT_VERSION = "0.37.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -2107,33 +2107,44 @@ async function pinPurchase(endpoint, fetchImpl) {
   return expectedComparison;
 }
 
-// Unpaid handoff for an agent that already has an x402 wallet. Build the
-// destination locally; a server-supplied link must never redirect a payment.
+// Check the budget before previewing. The preview then pins the same
+// endpoint whose request digest both HTTP and MCP buyers approve.
+export function quoteChecker(endpoint, maxUsdc, network = "eip155:8453", mcp = false) {
+  const policy = purchasePolicy(endpoint, maxUsdc, network);
+  const action = endpoint.pathname.slice("/api/".length);
+  return ({ status, paymentRequired }, qaPin, comparisonSha256) => {
+    if (status !== 402 || !Array.isArray(paymentRequired?.accepts) || paymentRequired.accepts.length !== 1) {
+      throw new Error("Expected one unpaid FetchDelta quote.");
+    }
+    const [offer] = policy(paymentRequired.x402Version, paymentRequired.accepts);
+    if (!offer) throw new Error("Offer does not match the authorized budget or catalog terms.");
+    checkAuthorization(endpoint, paymentRequired, offer, mcp);
+    const { asset, amount, payTo, scheme, maxTimeoutSeconds } = offer;
+    return {
+      action, requestSha256: requestSha256(endpoint, qaPin), paid: false, x402Version: 2,
+      scheme, network, asset, payTo, amount, usdc: String(Number(amount) / 1e6), maxTimeoutSeconds,
+      ...(qaPin ? { previewQa: qaPin } : {}),
+      ...(action === "gpu-series" ? { seriesSha256: comparisonSha256 } :
+        comparisonSha256 && action === "x402-scout" ? { scoutSha256: comparisonSha256 } :
+        comparisonSha256 ? { comparisonSha256 } : {}),
+      requiresPrivateReceipt: action === "page-watch-30d" || action === "gpu-history" || endpoint.searchParams.has("includeSource"),
+    };
+  };
+}
+
+// Build the destination locally; a server-supplied link must never redirect a payment.
 export async function preparePurchase(baseUrl, action, args = [], {
   maxUsdc = prices[action], network = "eip155:8453", fetchImpl = fetch,
 } = {}) {
   const body = action === "data-qa" ? qaRequest(args) : undefined;
   const endpoint = buildEndpoint(baseUrl, action, body ? [] : args);
-  const policy = purchasePolicy(endpoint, maxUsdc, network);
+  const check = quoteChecker(endpoint, maxUsdc, network);
   const qaPin = body && pinQa(body, await previewQa(baseUrl, body, fetchImpl));
   const comparisonSha256 = !body && await pinPurchase(endpoint, fetchImpl);
-  const { status, paymentRequired } = await inspectPayment(endpoint, fetchImpl, body);
-  if (status !== 402 || !Array.isArray(paymentRequired?.accepts) || paymentRequired.accepts.length !== 1) {
-    throw new Error("Expected one unpaid FetchDelta quote.");
-  }
-  const [offer] = policy(paymentRequired.x402Version, paymentRequired.accepts);
-  if (!offer) throw new Error("Offer does not match the authorized budget or catalog terms.");
-  checkAuthorization(endpoint, paymentRequired, offer);
-  const { asset, amount, payTo, scheme, maxTimeoutSeconds } = offer;
+  const quote = await inspectPayment(endpoint, fetchImpl, body);
   return {
-    action, method: body ? "POST" : "GET", url: endpoint.href, requestSha256: requestSha256(endpoint, qaPin),
-    paid: false, x402Version: 2,
-    ...(body ? { body, contentType: "application/json", previewQa: qaPin } : {}),
-    scheme, network, asset, payTo, amount, usdc: String(Number(amount) / 1e6), maxTimeoutSeconds,
-    ...(action === "gpu-series" ? { seriesSha256: comparisonSha256 } :
-      comparisonSha256 && action === "x402-scout" ? { scoutSha256: comparisonSha256 } :
-      comparisonSha256 ? { comparisonSha256 } : {}),
-    requiresPrivateReceipt: action === "page-watch-30d" || action === "gpu-history" || endpoint.searchParams.has("includeSource"),
+    ...check(quote, qaPin, comparisonSha256), method: body ? "POST" : "GET", url: endpoint.href,
+    ...(body ? { body, contentType: "application/json" } : {}),
   };
 }
 

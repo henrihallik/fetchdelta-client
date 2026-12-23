@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.36.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.37.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.36.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.37.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.36.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.37.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.36.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.37.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -940,6 +940,7 @@ For example, call `preview_gpu` with `{"model":"h100","gpus":8,"hours":24}` and 
 ```sh
 npx --no-install fetchdelta-mcp tools
 npx --no-install fetchdelta-mcp preview gpu --model h100
+MAX_PAYMENT_USDC=0.02 npx --no-install fetchdelta-mcp prepare gpu-prices --model h100 --gpus 8 --hours 24
 npx --no-install fetchdelta-mcp inspect gpu-series --model nvidia-h100
 npx --no-install fetchdelta-mcp inspect gpu-history
 npx --no-install fetchdelta-mcp preview market
@@ -958,14 +959,27 @@ client; a generic MCP connection alone cannot pay. The supplied MCP buyer uses
 the official MCP and x402 SDKs, checks the server URL, tool and transport, caps Base USDC
 payments at the product price, and makes one signed attempt without purchase retries.
 
+`inspect` shows an unpaid challenge. Use `prepare` with the same arguments
+to check the budget and payee and bind the preview where applicable. The
+command above prepares a comparison, not a GPU rental. A 0.02 USDC limit
+rejects the 0.99 archive even if a directory ranks it first. No wallet is needed.
+The output includes `method: "tools/call"`, exact `params`, `paid: false`, the
+per-call terms and `requestSha256`. Keep it private: it includes your inputs.
+After separate authorization, repeat the inputs with `pay`, the same limit,
+`--request-sha256 <approved digest>` and any required `--receipt <new file>`.
+Review changes rather than automatically approving a new digest. The digest
+identifies the operation and inputs, not a price, proof of payment or permission.
+
 For custom MCP clients, set request `_meta["com.fetchdelta/mcp-discovery"] = true`
 on the quote and purchase. Validate the `/mcp` URL and the exact tool name under
 `extensions.bazaar.info.input` before signing. Use its `inputSchema` for tool arguments,
 not HTTP query parameters. Older clients sending only a retention flag still receive
 the corresponding HTTP resource. Never interchange the two offers.
 
-For JavaScript, import `connectMcp`, `inspectMcp`, `payMcp`, and `pollMcp` from
-`fetchdelta-client/mcp`. `payMcp(client, api, action, urls, options)` accepts
+For JavaScript, import `connectMcp`, `inspectMcp`, `prepareMcp`, `payMcp` and `pollMcp` from
+`fetchdelta-client/mcp`. Use the plain client returned by `connectMcp`, never
+an auto-paying wrapper for previews or quotes. `prepareMcp(client, api, action, args, { maxUsdc: "0.02" })`
+returns the checked plan. `payMcp(client, api, action, urls, options)` accepts
 `signer` or `privateKey`, `maxUsdc`, `network` and `receiptPath`. A watch requires `receiptPath`;
 the function reserves a new owner-only file before signing and never returns its
 private token in the public result. Close the MCP client in a `finally` block.

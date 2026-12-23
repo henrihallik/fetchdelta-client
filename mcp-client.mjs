@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import {
   buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview,
   CLIENT_VERSION, checkRequestPin, checkSellerHost, createBuyer, finishPurchase, marketPreviewArgs, pinPriceEvidence,
-  pagePreviewArgs, pinDiff, pinQa, prices, purchaseArgs, qaRequest, readQaRecord, reserveReceipt, unpackGpu,
+  pagePreviewArgs, pinDiff, pinQa, prices, purchaseArgs, qaRequest, quoteChecker, readQaRecord, reserveReceipt, unpackGpu,
 } from "./agent-client.mjs";
 
 const watchAccessMeta = "com.fetchdelta/watch-access";
@@ -69,6 +69,66 @@ async function quoteMcp(client, params) {
   throw new Error(body?.error || "Expected an unpaid x402 challenge.");
 }
 
+async function pinMcp(client, baseUrl, action, urls, expected) {
+  let expectedComparison;
+  if (action.startsWith("gpu-")) {
+    const preview = await client.callTool({ name: "preview_gpu", arguments: Object.fromEntries(expected.searchParams) });
+    if (preview.isError) throw new Error(preview.structuredContent?.error || "GPU preview unavailable.");
+    expectedComparison = checkGpuPreview(expected, preview.structuredContent);
+    urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
+  }
+  if (action.startsWith("x402-")) {
+    const service = expected.searchParams.get("service");
+    const preview = await client.callTool({ name: "preview_market", arguments: service ? { service } : {} });
+    if (preview.isError) throw new Error("Market preview unavailable.");
+    expectedComparison = checkMarketPreview(expected, preview.structuredContent);
+    urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
+  }
+  const params = callParams(baseUrl, action, urls, true);
+  let qaPin;
+  if (action === "data-qa") {
+    const preview = await client.callTool({ name: "preview_data_qa", arguments: structuredClone(params.arguments) });
+    if (preview.isError) throw new Error("Card preview unavailable. No payment attempted.");
+    qaPin = pinQa(params.arguments, preview.structuredContent);
+  }
+  if (action === "pricing-snapshot" || action === "diff" || (action === "resolve" &&
+      (params.arguments.sourceSha256 || params.arguments.tableSha256 || params.arguments.markdownSha256 || params.arguments.companySha256))) {
+    const check = action === "pricing-snapshot" ? pinPriceEvidence : action === "diff" ? pinDiff : checkPagePins;
+    await check(expected, async url => {
+      const preview = await client.callTool({ name: "preview_page", arguments: {
+        url, ...(params.arguments.includeSource && { includeSource: true }),
+      } });
+      if (preview.isError) throw new Error("Page preview unavailable. No payment attempted.");
+      return preview.structuredContent;
+    });
+    if (action === "pricing-snapshot") params.arguments.evidence = expected.searchParams.get("evidence");
+    if (action === "diff" && expected.searchParams.has("markdownSha256")) {
+      params.arguments.markdownSha256 = expected.searchParams.get("markdownSha256");
+    }
+  }
+  if (action === "weather") {
+    const preview = await client.callTool({ name: "preview_weather", arguments: structuredClone(params.arguments) });
+    if (preview.isError) throw new Error(preview.structuredContent?.error || "Weather preview unavailable.");
+    checkWeatherPreview(preview.structuredContent, expected);
+    params.arguments.edition = expected.searchParams.get("edition");
+  }
+  return { params, qaPin, expectedComparison };
+}
+
+// Require a plain, non-auto-paying MCP transport, as for inspectMcp.
+export async function prepareMcp(client, baseUrl, action, urls = [], {
+  maxUsdc = prices[action], network = "eip155:8453",
+} = {}) {
+  const expected = buildEndpoint(baseUrl, action, action === "data-qa" ? [] : urls);
+  const check = quoteChecker(expected, maxUsdc, network, true);
+  const { params, qaPin, expectedComparison } = await pinMcp(client, baseUrl, action, urls, expected);
+  const quote = await quoteMcp(client, structuredClone(params));
+  return {
+    ...check(quote, qaPin, expectedComparison), url: new URL("/mcp", expected.origin).href,
+    method: "tools/call", params,
+  };
+}
+
 export async function payMcp(client, baseUrl, action, urls, {
   signer, privateKey, maxUsdc = prices[action], network, receiptPath, expectedRequestSha256,
 } = {}) {
@@ -76,51 +136,10 @@ export async function payMcp(client, baseUrl, action, urls, {
   try {
     if (!signer && !privateKey) throw new Error("An authorized signer or privateKey is required for pay mode.");
     const expected = buildEndpoint(baseUrl, action, action === "data-qa" ? [] : urls);
-    let expectedComparison;
     if (action === "gpu-history" && !receiptPath) throw new Error("Dataset purchases require a private receipt file.");
     if (expected.searchParams.has("includeSource") && !receiptPath) throw new Error("Source purchases require a private receipt file.");
-    if (action.startsWith("gpu-")) {
-      const preview = await client.callTool({ name: "preview_gpu", arguments: Object.fromEntries(expected.searchParams) });
-      if (preview.isError) throw new Error(preview.structuredContent?.error || "GPU preview unavailable.");
-      expectedComparison = checkGpuPreview(expected, preview.structuredContent);
-      urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
-    }
-    if (action.startsWith("x402-")) {
-      const service = expected.searchParams.get("service");
-      const preview = await client.callTool({ name: "preview_market", arguments: service ? { service } : {} });
-      if (preview.isError) throw new Error("Market preview unavailable.");
-      expectedComparison = checkMarketPreview(expected, preview.structuredContent);
-      urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
-    }
-    const params = callParams(baseUrl, action, urls, true);
-    let qaPin;
-    if (action === "data-qa") {
-      const preview = await client.callTool({ name: "preview_data_qa", arguments: structuredClone(params.arguments) });
-      if (preview.isError) throw new Error("Card preview unavailable. No payment attempted.");
-      qaPin = pinQa(params.arguments, preview.structuredContent);
-    }
-    if (action === "pricing-snapshot" || action === "diff" || (action === "resolve" &&
-        (params.arguments.sourceSha256 || params.arguments.tableSha256 || params.arguments.markdownSha256 || params.arguments.companySha256))) {
-      const check = action === "pricing-snapshot" ? pinPriceEvidence : action === "diff" ? pinDiff : checkPagePins;
-      await check(expected, async url => {
-        const preview = await client.callTool({ name: "preview_page", arguments: {
-          url, ...(params.arguments.includeSource && { includeSource: true }),
-        } });
-        if (preview.isError) throw new Error("Page preview unavailable. No payment attempted.");
-        return preview.structuredContent;
-      });
-      if (action === "pricing-snapshot") params.arguments.evidence = expected.searchParams.get("evidence");
-      if (action === "diff" && expected.searchParams.has("markdownSha256")) {
-        params.arguments.markdownSha256 = expected.searchParams.get("markdownSha256");
-      }
-    }
-    if (action === "weather") {
-      const preview = await client.callTool({ name: "preview_weather", arguments: params.arguments });
-      if (preview.isError) throw new Error(preview.structuredContent?.error || "Weather preview unavailable.");
-      checkWeatherPreview(preview.structuredContent, expected);
-      params.arguments.edition = expected.searchParams.get("edition");
-    }
     if (action === "page-watch-30d" && !receiptPath) throw new Error("Watch purchases require a private receipt file.");
+    const { params, qaPin, expectedComparison } = await pinMcp(client, baseUrl, action, urls, expected);
     checkRequestPin(expected, qaPin, expectedRequestSha256);
     receiptFile = await reserveReceipt(receiptPath);
     const wallet = await createBuyer(expected, { signer, privateKey, maxUsdc, network, qaPin }, true, receiptFile);
@@ -190,7 +209,8 @@ export async function main(argv = process.argv.slice(2)) {
   inspect <pricing-snapshot|page-watch-30d> <url> [url...]
   inspect|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash>] [--receipt <file>]
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
-  pay <action> [same arguments as inspect] [--request-sha256 <hash from fetchdelta prepare>] [--receipt <file>]
+  prepare <action> [same arguments as inspect] (unpaid, checked MCP tool, arguments and amount)
+  pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>]
   poll <receipt-file>
 
 Only pay can sign. Watch purchases require --receipt; tokens are never printed.
@@ -203,7 +223,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       console.log(JSON.stringify(await unpackGpu(action, args[0]), null, 2));
       return;
     }
-    if (!["tools", "preview", "inspect", "pay", "poll"].includes(mode)) throw new Error("Unknown MCP command.");
+    if (!["tools", "preview", "inspect", "prepare", "pay", "poll"].includes(mode)) throw new Error("Unknown MCP command.");
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
     client = await connectMcp(baseUrl);
     let result;
@@ -228,9 +248,11 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     } else {
       const { urls: options, receiptPath, expectedRequestSha256 } = purchaseArgs(mode, args);
       const urls = action === "data-qa" ? await readQaRecord(options) : options;
-      result = mode === "inspect" ? await inspectMcp(client, baseUrl, action, urls) : await payMcp(client, baseUrl, action, urls, {
-        privateKey: process.env.EVM_PRIVATE_KEY, maxUsdc: process.env.MAX_PAYMENT_USDC || prices[action],
-        network: process.env.PAYMENT_NETWORK || "eip155:8453", receiptPath, expectedRequestSha256,
+      const limits = { maxUsdc: process.env.MAX_PAYMENT_USDC || prices[action], network: process.env.PAYMENT_NETWORK || "eip155:8453" };
+      if (mode === "inspect") result = await inspectMcp(client, baseUrl, action, urls);
+      else if (mode === "prepare") result = await prepareMcp(client, baseUrl, action, urls, limits);
+      else result = await payMcp(client, baseUrl, action, urls, {
+        ...limits, privateKey: process.env.EVM_PRIVATE_KEY, receiptPath, expectedRequestSha256,
       });
     }
     console.log(JSON.stringify(result, null, 2));
