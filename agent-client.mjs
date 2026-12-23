@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.37.0";
+export const CLIENT_VERSION = "0.38.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -112,15 +112,17 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     }
     const fields = new Map([["--markdown-sha256", "markdownSha256"], ...(action === "diff"
       ? [["--since-sha256", "sinceSha256"]]
-      : [["--source-sha256", "sourceSha256"], ["--table-sha256", "tableSha256"], ["--company-sha256", "companySha256"]])]);
+      : [["--source-sha256", "sourceSha256"], ["--table-sha256", "tableSha256"],
+        ["--company-sha256", "companySha256"], ["--product-sha256", "productSha256"]])]);
     for (let i = 1; i < urls.length; i += 2) {
       const field = fields.get(urls[i]);
       if (!field || endpoint.searchParams.has(field) || !isHash(urls[i + 1])) {
         if (action === "diff") throw new Error("Diff needs 1 URL and optional unique --since-sha256 and --markdown-sha256 hashes.");
-        throw new Error("Resolve needs 1 URL and optional unique source, company, table or Markdown SHA-256 pins from the free preview.");
+        throw new Error("Resolve needs 1 URL and optional unique source, company, product, table or Markdown SHA-256 pins from the free preview.");
       }
       endpoint.searchParams.set(field, urls[i + 1]);
     }
+    if (endpoint.searchParams.has("productSha256")) checkProductUrl(urls[0], endpoint.searchParams);
     if (endpoint.searchParams.has("companySha256")) {
       if (endpoint.searchParams.has("includeSource")) throw new Error("Use a regular page preview for company data.");
       checkCompanyHomepage(urls[0]);
@@ -142,11 +144,12 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     url.hash = "";
     endpoint.searchParams.append("url", url.toString());
   }
-  // Match the exact upgrade.companyUrl handed to a buyer by HTTP and A2A.
-  const companyPin = endpoint.searchParams.get("companySha256");
-  if (companyPin) {
-    endpoint.searchParams.delete("companySha256");
-    endpoint.searchParams.set("companySha256", companyPin);
+  // Match the upgrade URLs handed to a buyer by HTTP and A2A.
+  for (const key of ["companySha256", "productSha256"]) {
+    const pin = endpoint.searchParams.get(key);
+    if (!pin) continue;
+    endpoint.searchParams.delete(key);
+    endpoint.searchParams.set(key, pin);
   }
   return endpoint;
 }
@@ -218,6 +221,15 @@ function checkCompanyHomepage(value) {
   if (u.protocol !== "https:" || u.port || u.username || u.password || /[?#]/.test(u.href) ||
       !/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/?)?$/i.test(u.pathname)) {
     throw new Error("Company data needs a direct HTTPS homepage without query or fragment.");
+  }
+}
+
+function checkProductUrl(value, params) {
+  const u = new URL(value);
+  if (typeof value !== "string" || value.length > 2000 || u.href !== value || !/^https:\/\/[^\s\\?#@]+$/.test(value) ||
+      u.port || /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/?)?$/i.test(u.pathname) ||
+      params?.has("includeSource") || params?.has("companySha256")) {
+    throw new Error("Product offers need a direct HTTPS path without query, fragment, company or source attachment.");
   }
 }
 
@@ -1089,6 +1101,41 @@ export function verifyCompanyProfile(page, expected) {
   return sha256(JSON.stringify(data)) === expected;
 }
 
+const offerLabel = (v, limit = 200) => typeof v === "string" && v.length > 0 && v.length <= limit &&
+  v.trim().replace(/\s+/g, " ") === v && !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\ud800-\udfff\ufffd]/u.test(v);
+const currencyCode = v => typeof v === "string" && /^[A-Z]{3}$/.test(v);
+const availabilityStates = new Set(["InStock", "OutOfStock", "BackOrder", "Discontinued", "InStoreOnly", "LimitedAvailability",
+  "OnlineOnly", "PreOrder", "PreSale", "SoldOut", "Reserved", "MadeToOrder"]);
+const offerFields = ["name", "sku", "variant", "price", "currency", "availability", "priceValidUntil"];
+
+export function verifyProductOffers(page, expected) {
+  if (!isHash(expected) || page?.productSha256 !== expected || page.status !== 200 || page.url !== page.finalUrl ||
+      typeof page.fetchedAt !== "string" || !Number.isFinite(Date.parse(page.fetchedAt)) ||
+      new Date(page.fetchedAt).toISOString() !== page.fetchedAt) return false;
+  try { checkProductUrl(page.url); } catch { return false; }
+  const product = page.product, offers = product?.offers;
+  if (!offerLabel(product?.name) || !Array.isArray(offers) || Object.keys(product).length !== 2 ||
+      !offers.length || offers.length > 32) return false;
+  const skus = new Set(), variants = new Set(), rows = [];
+  for (const o of offers) {
+    if (!o || Object.keys(o).length !== offerFields.length || !offerFields.every(k => Object.hasOwn(o, k)) ||
+        !offerLabel(o.name) || (o.sku !== null && !offerLabel(o.sku, 96)) || skus.has(o.sku) || variants.has(o.variant) ||
+        (o.variant !== null && (typeof o.variant !== "string" || !/^[1-9][0-9]{0,23}$/.test(o.variant))) ||
+        (offers.length > 1 && (!o.variant || !o.sku)) || typeof o.price !== "string" ||
+        !/^(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,6})?$/.test(o.price) || !Number(o.price) ||
+        !currencyCode(o.currency) || o.currency !== offers[0].currency ||
+        (o.availability !== null && !availabilityStates.has(o.availability))) return false;
+    const until = o.priceValidUntil;
+    if (until !== null && (typeof until !== "string" || !/^\d{4}-\d\d-\d\d$/.test(until) ||
+        !Number.isFinite(Date.parse(until)) || !new Date(until).toISOString().startsWith(until) ||
+        until < page.fetchedAt.slice(0, 10))) return false;
+    skus.add(o.sku);
+    variants.add(o.variant);
+    rows.push(offerFields.map(k => o[k]));
+  }
+  return sha256(JSON.stringify(["fetchdelta:product:v1", page.url, product.name, rows])) === expected;
+}
+
 // Pin the release key. Never look up a key from the receipt, its header or its URLs.
 const pageKey = Object.freeze({
   kty: "EC", crv: "P-256", x: "jf4iX62d3B0f8TxNFk7ob2mXKduXoC0HP2vNUBmGEGw", y: "-H7AHZNrxG0C6Xtr4HuDSZPjuGFOsz5OV5xd35EFWsw",
@@ -1162,10 +1209,12 @@ export async function checkPagePins(endpoint, preview) {
   const hashes = endpoint.searchParams.getAll("markdownSha256");
   const sources = endpoint.searchParams.getAll("sourceSha256");
   const profiles = endpoint.searchParams.getAll("companySha256");
-  const all = [...pins, ...hashes, ...sources, ...profiles];
-  if (targets.length !== 1 || pins.length > 1 || hashes.length > 1 || sources.length > 1 || profiles.length > 1 ||
+  const products = endpoint.searchParams.getAll("productSha256");
+  const all = [...pins, ...hashes, ...sources, ...profiles, ...products];
+  if (targets.length !== 1 || pins.length > 1 || hashes.length > 1 || sources.length > 1 || profiles.length > 1 || products.length > 1 ||
       !all.length || !all.every(isHash)) throw new Error("Invalid page pins or URL.");
   const include = endpoint.searchParams.getAll("includeSource");
+  if (products.length) checkProductUrl(targets[0], endpoint.searchParams);
   if (profiles.length) {
     if (include.length) throw new Error("Use a regular page preview for company data.");
     checkCompanyHomepage(targets[0]);
@@ -1175,6 +1224,15 @@ export async function checkPagePins(endpoint, preview) {
     checkSourceUrl(targets[0]);
   }
   const page = await preview(targets[0], include.length === 1);
+  if (products.length) {
+    const info = page?.productPreview;
+    if (page?.url !== targets[0] || page.finalUrl !== page.url || page.status !== 200 ||
+        info?.productSha256 !== products[0] || !offerLabel(info.name) || !currencyCode(info.currency) ||
+        !Number.isInteger(info.count) || info.count < 1 || info.count > 32 ||
+        !Number.isInteger(info.availabilityCount) || info.availabilityCount < 0 || info.availabilityCount > info.count) {
+      throw new Error("Product offers missing or changed. No payment attempted.");
+    }
+  }
   if (profiles.length) {
     const info = page?.companyPreview;
     if (page?.url !== targets[0] || page.finalUrl !== page.url || page.status !== 200 ||
@@ -1701,9 +1759,12 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
       (resource !== expected.href && resource !== new URL(expected.pathname, expected.origin).href)) {
     throw new Error("Payment resource does not match the requested API operation.");
   }
-  if (expected.pathname === "/api/diff") {
+  if (expected.pathname === "/api/diff" || (expected.pathname === "/api/resolve" && expected.searchParams.has("productSha256"))) {
     const schema = mcp ? input?.inputSchema :
       paymentRequired.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams;
+    if (expected.searchParams.has("productSha256") && schema?.properties?.productSha256?.type !== "string") {
+      throw new Error("Resolve quote does not advertise product offer checks. No payment attempted.");
+    }
     for (const key of ["sinceSha256", "markdownSha256"]) {
       if (expected.searchParams.has(key) && schema?.properties?.[key]?.type !== "string") {
         throw new Error("Diff quote does not advertise the required change checks. No payment attempted.");
@@ -1993,6 +2054,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("companySha256")) {
     receipt.previewCompanySha256 = endpoint.searchParams.get("companySha256");
   }
+  if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("productSha256")) {
+    receipt.previewProductSha256 = endpoint.searchParams.get("productSha256");
+  }
   if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("markdownSha256")) {
     receipt.previewMarkdownSha256 = endpoint.searchParams.get("markdownSha256");
   }
@@ -2032,6 +2096,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   } else if (receipt.previewCompanySha256 && (body.url !== endpoint.searchParams.get("url") ||
       !verifyCompanyProfile(body, receipt.previewCompanySha256))) {
     deliveryError ||= "Company profile does not match the preview";
+  } else if (receipt.previewProductSha256 && (body.url !== endpoint.searchParams.get("url") ||
+      !verifyProductOffers(body, receipt.previewProductSha256))) {
+    deliveryError ||= "Product offers do not match the preview";
   } else if (receipt.previewTableSha256 && (body.url !== endpoint.searchParams.get("url") ||
       !verifyTables(body, receipt.previewTableSha256))) {
     deliveryError ||= "Tables do not match the preview";
@@ -2092,7 +2159,7 @@ async function pinPurchase(endpoint, fetchImpl) {
   if (endpoint.pathname === "/api/diff") {
     await pinDiff(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
   }
-  if (endpoint.pathname === "/api/resolve" && ["sourceSha256", "tableSha256", "markdownSha256", "companySha256", "includeSource"].some(k => endpoint.searchParams.has(k))) {
+  if (endpoint.pathname === "/api/resolve" && ["sourceSha256", "tableSha256", "markdownSha256", "companySha256", "productSha256", "includeSource"].some(k => endpoint.searchParams.has(k))) {
     await checkPagePins(endpoint, (target, include) => previewPage(endpoint.origin, target, fetchImpl, include));
   }
   if (endpoint.pathname === "/api/pricing-snapshot") {
@@ -2305,10 +2372,11 @@ export async function main(argv = process.argv.slice(2)) {
   compare pricing-snapshot --receipt <file> (offline)
   audit tables --receipt <pinned-resolve-receipt> (offline)
   audit company-profile --receipt <pinned-resolve-receipt> (offline, website claims only)
+  audit product-offers --receipt <pinned-resolve-receipt> (offline, page-declared prices only)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
   audit page --receipt <file> --url <requested-url> [--source <original-bytes> | --extract-source <new-file>] [--sample] (offline)
     observationSha256 covers the compact signed JWS, with no trailing newline. No timestamp request is sent.
-  inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash>] [--receipt <file>]
+  inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash> | --product-sha256 <hash>] [--receipt <file>]
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
@@ -2458,6 +2526,13 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
         throw new Error("Seller report does not match the saved preview. Do not repurchase.");
       }
       console.log(JSON.stringify({ matchesSavedPreview: true, service: previewSeller.service, edition: previewSeller.edition }));
+      return;
+    }
+    if (mode === "audit" && action === "product-offers") {
+      if (args.length !== 2 || args[0] !== "--receipt") throw new Error("Use audit product-offers --receipt <file>.");
+      const { body, deliveryError, previewProductSha256 } = JSON.parse(await readFile(args[1], "utf8"));
+      if (deliveryError || !verifyProductOffers(body, previewProductSha256)) throw new Error("Invalid product offers. Do not repurchase.");
+      console.log(JSON.stringify({ matchesSavedOffers: true, productSha256: previewProductSha256, count: body.product.offers.length }));
       return;
     }
     if (mode === "audit" && action === "company-profile") {

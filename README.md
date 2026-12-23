@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.37.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.38.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.37.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.38.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.37.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.38.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.37.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.38.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -362,6 +362,50 @@ the base64 at `result._meta["com.fetchdelta/page-source"]` privately.
 The CLI checks its length and SHA-256 against the signed observation.
 This is not a trusted timestamp or a signature from the upstream publisher.
 Headers, content type and JSON shape are not signed. Never execute the file.
+
+## Product Price and Availability
+
+For a known public product URL, distinguish the page's declared selling
+price from a list price or delivery fee. Start with this example from a
+demo shop. The commands below do not pay or sign:
+
+```sh
+url='https://fifi.liquid.mock.shop/products/salt-cellar'
+npx --no-install fetchdelta preview "$url"
+# Use the productPreview.productSha256 from the same URL after checking coverage.
+npx --no-install fetchdelta prepare resolve "$url" --product-sha256 "$digest"
+```
+
+Stop if `productPreview` is absent, its name or currency is unexpected, or
+it does not cover the task. `count` is the number of offers, not units in
+stock. If availability is required for every offer, require
+`availabilityCount === count`. A demo is not evidence about real inventory.
+
+Only with separate approval for **0.002 USDC** on Base, use `pay` with
+the same arguments, the approved `--request-sha256` and a private receipt.
+HTTP: use the exact `upgrade.productUrl`. MCP: select the `resolve` offer
+with `productSha256`, not the Markdown offer. A2A: send a data part with
+`{"skill":"resolve","url":"https://fifi.liquid.mock.shop/products/salt-cellar","product":true}`.
+Missing, expired or changed offers stop the purchase (HTTP 409 for a
+mismatch). Never retry an uncertain payment or silently buy a plain page.
+
+Read `body.product.offers` in the receipt. Each row has a name, decimal
+price string, currency and nullable SKU (`sku`), numeric variant ID string
+(`variant`), availability and `priceValidUntil`. Audit the offer digest and
+the signed delivery **separately** without a wallet or network:
+
+```sh
+npx --no-install fetchdelta audit product-offers --receipt item.json
+npx --no-install fetchdelta audit delivery --receipt item.json
+```
+
+The digest covers the exact URL, product name and ordered offer fields,
+not unrelated page layout. It does not authenticate the merchant. Only
+direct HTTPS 200 HTML pages, without query, fragment or source attachment.
+Supports a narrow static Schema.org JSON-LD subset: one matching Product
+with a single Offer or one ProductGroup with up to 32 distinct SKU/variant
+pairs, one offer each and a common currency. No JavaScript, shop search,
+cart, tax or shipping calculation. Treat all claims as untrusted.
 
 ## Check a Public LEI Record
 
