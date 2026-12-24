@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import {
   buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview, checkWatchPoll,
   CLIENT_VERSION, checkRequestPin, checkSellerHost, createBuyer, finishPurchase, marketPreviewArgs, marketPreviewWait, pinPriceEvidence,
-  checkRecoveryOptions, newRecovery, purchaseSummary,
+  checkRecoveryOptions, checkRecoveryPreview, newRecovery, purchaseSummary,
   pagePreviewArgs, pinDiff, pinQa, prices, purchaseArgs, qaRequest, quoteChecker, readQaRecord, reserveReceipt, unpackGpu,
 } from "./agent-client.mjs";
 
@@ -82,7 +82,7 @@ async function quoteMcp(client, params) {
   throw new Error(body?.error || "Expected an unpaid x402 challenge.");
 }
 
-async function pinMcp(client, baseUrl, action, urls, expected) {
+async function pinMcp(client, baseUrl, action, urls, expected, recoverable = false) {
   let expectedComparison, weather;
   if (action.startsWith("gpu-")) {
     const preview = await client.callTool({ name: "preview_gpu", arguments: Object.fromEntries(expected.searchParams) });
@@ -113,7 +113,7 @@ async function pinMcp(client, baseUrl, action, urls, expected) {
         url, ...(params.arguments.includeSource && { includeSource: true }),
       } });
       if (preview.isError) throw new Error("Page preview unavailable. No payment attempted.");
-      return preview.structuredContent;
+      return checkRecoveryPreview(preview.structuredContent, url, recoverable);
     });
     if (action === "pricing-snapshot") params.arguments.evidence = expected.searchParams.get("evidence");
     if (action === "diff" && expected.searchParams.has("markdownSha256")) {
@@ -157,7 +157,7 @@ export async function payMcp(client, baseUrl, action, urls, {
     if (action === "gpu-history" && !receiptPath) throw new Error("Dataset purchases require a private receipt file.");
     if (expected.searchParams.has("includeSource") && !receiptPath) throw new Error("Source purchases require a private receipt file.");
     if (action === "page-watch-30d" && !receiptPath) throw new Error("Watch purchases require a private receipt file.");
-    const { params, qaPin, expectedComparison } = await pinMcp(client, baseUrl, action, urls, expected);
+    const { params, qaPin, expectedComparison } = await pinMcp(client, baseUrl, action, urls, expected, recoverable);
     checkRequestPin(expected, qaPin, expectedRequestSha256);
     const recovery = recoverable ? newRecovery(expected, expectedComparison) : undefined;
     if (recovery) params._meta[recoveryMeta] = "v1";
@@ -247,7 +247,8 @@ export async function main(argv = process.argv.slice(2)) {
   Use fetchdelta read weather to read the saved forecast offline.
   prepare <action> [same arguments as inspect] (unpaid, checked MCP tool, arguments and amount)
   pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>] [--recoverable]
-  --recoverable requires a private receipt; only GPU, weather and market on FetchDelta Base.
+  --recoverable requires a private receipt; GPU, weather, market, pinned resolve or pricing-snapshot on FetchDelta Base.
+  Pages: distinct direct public HTTPS URLs without query strings. Keeps private URLs locally and an encrypted seller copy.
   If interrupted, use fetchdelta recover --receipt <pending-file> --out <new-file>. Do not repurchase.
   poll <receipt-file>
 

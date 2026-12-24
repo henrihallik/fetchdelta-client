@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.48.1";
+export const CLIENT_VERSION = "0.49.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -27,7 +27,12 @@ const USDC = {
 const BASE_RECEIVER = "0x788aa4a08da3025c5b5a68be80752ca244e73158";
 const recoveryOrigin = "https://fetchdelta.com";
 const recoveryHeader = "X-FetchDelta-Recovery";
-const recoverableActions = ["gpu-prices", "gpu-series", "gpu-history", "weather", "x402-market", "x402-scout"];
+const checkpointLimit = 2 * 1024 * 1024;
+const recoverableActions = ["gpu-prices", "gpu-series", "gpu-history", "weather", "x402-market", "x402-scout", "resolve", "pricing-snapshot"];
+const resolvePinFlags = {
+  markdownSha256: "--markdown-sha256", sourceSha256: "--source-sha256", tableSha256: "--table-sha256",
+  companySha256: "--company-sha256", productSha256: "--product-sha256",
+};
 const isService = value => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,159}$/.test(value);
 const isHost = value => typeof value === "string" && value.length <= 253 &&
   /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(value);
@@ -133,10 +138,9 @@ export function buildEndpoint(baseUrl, action, urls = []) {
       urls = urls.slice();
       urls.splice(urls.indexOf("--include-source"), 1);
     }
-    const fields = new Map([["--markdown-sha256", "markdownSha256"], ...(action === "diff"
-      ? [["--since-sha256", "sinceSha256"]]
-      : [["--source-sha256", "sourceSha256"], ["--table-sha256", "tableSha256"],
-        ["--company-sha256", "companySha256"], ["--product-sha256", "productSha256"]])]);
+    const fields = new Map(action === "diff"
+      ? [["--markdown-sha256", "markdownSha256"], ["--since-sha256", "sinceSha256"]]
+      : Object.entries(resolvePinFlags).map(([field, flag]) => [flag, field]));
     for (let i = 1; i < urls.length; i += 2) {
       const field = fields.get(urls[i]);
       if (!field || endpoint.searchParams.has(field) || !isHash(urls[i + 1])) {
@@ -2482,8 +2486,13 @@ export async function reserveReceipt(path, recovery) {
       const next = await open(temp, "wx", 0o600);
       try {
         try {
-          await next.writeFile(JSON.stringify({ ...receipt, authorization: this.authorization,
-            ...(recovery && receipt.deliveryError && { recovery }) }, null, 2) + "\n");
+          // A damaged delivery is still a recovery checkpoint. Indentation
+          // can expand a valid server-sized body beyond the reader's limit.
+          const pending = recovery && receipt.deliveryError;
+          const saved = JSON.stringify({ ...receipt, authorization: this.authorization,
+            ...(pending && { recovery }) }, null, pending ? 0 : 2) + "\n";
+          if (pending && Buffer.byteLength(saved) > checkpointLimit) throw Error("Oversized checkpoint");
+          await next.writeFile(saved);
           await next.sync();
         } finally {
           await next.close();
@@ -2669,6 +2678,11 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
       (typeof body.access?.token !== "string" || !/^[0-9a-f]{64}$/i.test(body.access.token))) {
     deliveryError ||= "Paid watch response has no valid access token";
   }
+  if (!deliveryError && authorization?.recoverable && (endpoint.pathname === "/api/resolve"
+    ? body.status !== 200 || body.finalUrl !== endpoint.searchParams.get("url")
+    : receipt.previewUrls?.some((url, i) => body.sources[i]?.source?.finalUrl !== url))) {
+    deliveryError = "Recovery requires direct pages";
+  }
   if (!deliveryError && endpoint.origin === "https://fetchdelta.com" && endpoint.pathname === "/api/resolve") {
     try { auditPageObservation(body, endpoint.searchParams.get("url")); }
     catch { deliveryError = "Missing or invalid signed page observation"; }
@@ -2703,16 +2717,25 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   return receipt;
 }
 
-async function pinPurchase(endpoint, fetchImpl) {
+export function checkRecoveryPreview(page, url, recoverable) {
+  if (recoverable && (page?.status !== 200 || page.url !== url || page.finalUrl !== url)) {
+    throw Error("Recovery needs direct HTTPS 200 pages. No payment attempted.");
+  }
+  return page;
+}
+
+async function pinPurchase(endpoint, fetchImpl, recoverable = false) {
+  const preview = async (target, include) => checkRecoveryPreview(
+    await previewPage(endpoint.origin, target, fetchImpl, include), target, recoverable);
   if (endpoint.pathname === "/api/diff") {
     await pinDiff(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
   }
   if ((endpoint.pathname === "/api/page-watch-30d" && endpoint.searchParams.has("productSha256")) ||
       (endpoint.pathname === "/api/resolve" && ["sourceSha256", "tableSha256", "markdownSha256", "companySha256", "productSha256", "includeSource"].some(k => endpoint.searchParams.has(k)))) {
-    await checkPagePins(endpoint, (target, include) => previewPage(endpoint.origin, target, fetchImpl, include));
+    await checkPagePins(endpoint, preview);
   }
   if (endpoint.pathname === "/api/pricing-snapshot") {
-    await pinPriceEvidence(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
+    await pinPriceEvidence(endpoint, preview);
   }
   if (endpoint.pathname.startsWith("/api/gpu-")) {
     return { expectedComparison: checkGpuPreview(endpoint, await previewGpu(endpoint, fetchImpl)) };
@@ -2773,17 +2796,45 @@ export function checkRecoveryOptions(endpoint, { recoverable = false, receiptPat
   if (typeof recoverable !== "boolean" || (recoverable && (!receiptPath || endpoint.origin !== recoveryOrigin ||
       endpoint.hash || (network ?? "eip155:8453") !== "eip155:8453" ||
       !recoverableActions.some(action => PRODUCTS[action].path === endpoint.pathname)))) {
-    throw Error("Recovery needs a GPU, weather or market purchase on FetchDelta Base with --receipt.");
+    throw Error("Recovery needs an eligible FetchDelta Base purchase with --receipt.");
   }
+  if (recoverable && ["/api/resolve", "/api/pricing-snapshot"].includes(endpoint.pathname)) {
+    const q = endpoint.searchParams, targets = q.getAll("url");
+    if (!targets.length || new Set(targets).size !== targets.length || targets.some(raw => {
+      const url = new URL(raw);
+      return raw !== url.href || url.protocol !== "https:" || url.port || url.username || url.password || /[?#]/.test(raw);
+    }) || endpoint.pathname === "/api/resolve" && !Object.keys(resolvePinFlags).some(k => isHash(q.get(k)))) {
+      throw Error("Recovery needs distinct direct HTTPS URLs without queries and a preview pin for resolve.");
+    }
+  }
+}
+
+function recoveryEndpoint(action, recovery) {
+  const endpoint = buildEndpoint(recoveryOrigin, action, recovery.args);
+  if (action === "pricing-snapshot") {
+    const pins = recovery.evidence?.split(",");
+    if (!pins || pins.length !== recovery.args.length || !pins.every(isHash)) throw Error("Invalid price evidence.");
+    endpoint.searchParams.set("evidence", recovery.evidence);
+  } else if (recovery.evidence !== undefined || (action !== "resolve" && !isHash(endpoint.searchParams.get("edition")))) {
+    throw Error("Invalid recovery pins.");
+  }
+  checkRecoveryOptions(endpoint, { recoverable: true, receiptPath: true });
+  return endpoint;
 }
 
 // Both transports recover the same pinned HTTP result. No payment, tool
 // metadata or signer belongs in the private recovery parameters.
 export function newRecovery(endpoint, expectedComparison) {
-  const args = [...endpoint.searchParams].flatMap(([k, v]) => ["--" + k, v]);
-  const recovery = { key: randomBytes(32).toString("hex"), args, expectedComparison };
-  const rebuilt = buildEndpoint(recoveryOrigin, endpoint.pathname.slice(5), args);
-  if (!isHash(endpoint.searchParams.get("edition")) || args.length > 32 ||
+  const action = endpoint.pathname.slice(5), q = endpoint.searchParams;
+  const args = PRODUCTS[action].maxUrls ? q.getAll("url") : [...q].flatMap(([k, v]) => ["--" + k, v]);
+  if (action === "resolve") {
+    if (q.has("includeSource")) args.push("--include-source");
+    for (const [field, flag] of Object.entries(resolvePinFlags)) if (q.has(field)) args.push(flag, q.get(field));
+  }
+  const recovery = { key: randomBytes(32).toString("hex"), args, expectedComparison,
+    ...(action === "pricing-snapshot" && { evidence: q.get("evidence") }) };
+  const rebuilt = recoveryEndpoint(action, recovery);
+  if (args.length > 32 ||
       requestSha256(rebuilt) !== requestSha256(endpoint) || Buffer.byteLength(JSON.stringify(recovery)) > 8192) {
     throw Error("Invalid recovery parameters. No payment attempted.");
   }
@@ -2806,7 +2857,7 @@ export async function payForRequest(endpoint, {
   if (qa && (endpoint.search || endpoint.hash) || !qa && input !== undefined) throw new Error("Unexpected payment parameters.");
   const requestBody = qa ? qaRequest(input) : undefined;
   const qaPin = qa && pinQa(requestBody, await previewQa(endpoint.origin, requestBody, fetchImpl));
-  const { expectedComparison } = qa ? {} : await pinPurchase(endpoint, fetchImpl);
+  const { expectedComparison } = qa ? {} : await pinPurchase(endpoint, fetchImpl, recoverable);
   checkRequestPin(endpoint, qaPin, expectedRequestSha256);
   const recovery = recoverable ? newRecovery(endpoint, expectedComparison) : undefined;
   const file = await reserveReceipt(receiptPath, recovery);
@@ -2860,7 +2911,7 @@ export async function payForRequest(endpoint, {
 export async function recoverPurchase(path, output, fetchImpl = fetch) {
   const invalid = () => { throw Error("Expected a private pending recovery file. Do not repurchase."); };
   let pending;
-  try { pending = JSON.parse(await readBoundedFile(path, 2 * 1024 * 1024, "Invalid checkpoint.")); }
+  try { pending = JSON.parse(await readBoundedFile(path, checkpointLimit, "Invalid checkpoint.")); }
   catch { invalid(); }
   const { authorization: auth, recovery } = pending || {};
   const action = recoverableActions.find(name => PRODUCTS[name].path === auth?.operation);
@@ -2871,8 +2922,8 @@ export async function recoverPurchase(path, output, fetchImpl = fetch) {
       !/^0x[a-f0-9]{40}$/i.test(auth.from) || !isHash(recovery?.key) || !Array.isArray(recovery.args) ||
       recovery.args.length > 32 || !recovery.args.every(a => typeof a === "string")) invalid();
   let endpoint;
-  try { endpoint = buildEndpoint(recoveryOrigin, action, recovery.args); } catch { invalid(); }
-  if (auth.requestSha256 !== requestSha256(endpoint) || !isHash(endpoint.searchParams.get("edition")) ||
+  try { endpoint = recoveryEndpoint(action, recovery); } catch { invalid(); }
+  if (auth.requestSha256 !== requestSha256(endpoint) ||
       !validRecordedPayment(PRODUCTS[action], { network: auth.network, amount: auth.value, asset: auth.asset, payTo: auth.to }) ||
       (["gpu-prices", "gpu-series"].includes(action) || action === "x402-scout" && !endpoint.searchParams.has("service")
         ? !isHash(recovery.expectedComparison) : recovery.expectedComparison !== undefined)) invalid();
@@ -2971,7 +3022,8 @@ export async function main(argv = process.argv.slice(2)) {
   prepare <action> [same arguments as inspect] (unpaid, checked URL and amount)
   reconcile <private-receipt-file> <rpc-transaction-receipt-file> (offline, no finality check)
   pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>] [--recoverable]
-  --recoverable (last): GPU, weather or market on FetchDelta Base. Requires --receipt.
+  --recoverable (last): GPU, weather, market, pinned resolve or pricing-snapshot on FetchDelta Base. Requires --receipt.
+  Pages: distinct direct public HTTPS URLs without query strings. Keeps private URLs locally and an encrypted seller copy.
   recover --receipt <pending-file> --out <new-file> (up to 24h, no wallet or new payment)
   poll <receipt-file>
 
