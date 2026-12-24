@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.53.0";
+export const CLIENT_VERSION = "0.54.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -1195,13 +1195,13 @@ function recordArgs(url, digest) {
   return [url, "--include-source", "--source-sha256", digest];
 }
 
-// The record itself is free. Only quote a signed copy of the exact bytes
-// read directly here. No server-supplied link, credentials or signing code.
-export async function checkCompany(kind, id, { baseUrl = "https://fetchdelta.com", fetchImpl = fetch, maxUsdc, network } = {}) {
-  const sourceUrl = companyUrl(kind, id), name = kind.toUpperCase();
+function checkRecordOrigin(baseUrl, network, name) {
   if (validateBaseUrl(baseUrl).origin !== "https://fetchdelta.com" || (network && network !== "eip155:8453")) {
     throw Error("The " + name + " receipt verifier requires the FetchDelta Base mainnet offer.");
   }
+}
+
+async function publicRecord(sourceUrl, name, fetchImpl) {
   const response = await fetchImpl(sourceUrl, {
     headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(15000),
   });
@@ -1210,7 +1210,15 @@ export async function checkCompany(kind, id, { baseUrl = "https://fetchdelta.com
     await response.body?.cancel();
     throw Error("Public " + name + " record unavailable: HTTP " + response.status);
   }
-  const bytes = await boundedSource(response, sourceLimit, name + " record exceeds 256 KiB.");
+  return boundedSource(response, sourceLimit, name + " record exceeds 256 KiB.");
+}
+
+// The record itself is free. Only quote a signed copy of the exact bytes
+// read directly here. No server-supplied link, credentials or signing code.
+export async function checkCompany(kind, id, { baseUrl = "https://fetchdelta.com", fetchImpl = fetch, maxUsdc, network } = {}) {
+  const sourceUrl = companyUrl(kind, id), name = kind.toUpperCase();
+  checkRecordOrigin(baseUrl, network, name);
+  const bytes = await publicRecord(sourceUrl, name, fetchImpl);
   const record = companyRecord(kind, id, bytes);
   const sourceSha256 = sha256(bytes);
   const resolveArgs = recordArgs(sourceUrl, sourceSha256);
@@ -1219,8 +1227,7 @@ export async function checkCompany(kind, id, { baseUrl = "https://fetchdelta.com
     resolveArgs, quote, scope: "Free public data. Optional FetchDelta signed copy, not registry endorsement or identity verification." };
 }
 
-export function auditCompany(kind, id, receipt, expectedRequestSha256, { pagePublicKey, deliveryPublicKey } = {}) {
-  const sourceUrl = companyUrl(kind, id), name = kind.toUpperCase();
+function auditRecord(sourceUrl, name, receipt, expectedRequestSha256, { pagePublicKey, deliveryPublicKey } = {}) {
   const { body, previewSourceSha256: digest } = receipt || {};
   if (receipt?.includeSource !== true || !isHash(digest) || digest !== body?.sourceSha256 ||
       !isHash(expectedRequestSha256) || expectedRequestSha256 !== requestSha256(
@@ -1228,17 +1235,135 @@ export function auditCompany(kind, id, receipt, expectedRequestSha256, { pagePub
     throw Error(name + " receipt does not match the approved request. Do not repurchase.");
   }
   const proof = auditPageObservation(body, sourceUrl, { trustedKey: pagePublicKey });
-  if (!proof.bundledSourceVerified) throw Error("No verified " + name + " source attachment. Do not repurchase.");
+  if (!proof.bundledSourceVerified || proof.status !== 200 || body.finalUrl !== sourceUrl) {
+    throw Error("No verified " + name + " source attachment. Do not repurchase.");
+  }
   const delivery = auditDelivery(receipt, { trustedKey: deliveryPublicKey, expectedRequestSha256 });
   if (delivery.path !== "/api/resolve" || delivery.status !== 200) throw Error("Unexpected " + name + " delivery. Do not repurchase.");
-  return { record: companyRecord(kind, id, Buffer.from(body.sourceBase64, "base64")), sourceUrl, sourceSha256: digest,
+  return { sourceUrl, sourceSha256: digest,
     sourceBytes: proof.sourceBytes, fetchedAt: proof.fetchedAt, observationSha256: proof.observationSha256,
     requestSha256: delivery.requestSha256, observationVerified: true, deliveryVerified: true, finalityChecked: false,
     scope: "Signed FetchDelta statements about a saved record, not its current status or a registry signature." };
 }
 
+export function auditCompany(kind, id, receipt, expectedRequestSha256, keys) {
+  const proof = auditRecord(companyUrl(kind, id), kind.toUpperCase(), receipt, expectedRequestSha256, keys);
+  return { record: companyRecord(kind, id, Buffer.from(receipt.body.sourceBase64, "base64")), ...proof };
+}
+
 export const checkLei = (id, options) => checkCompany("lei", id, options);
 export const auditLei = (id, receipt, digest, keys) => auditCompany("lei", id, receipt, digest, keys);
+
+const citationFields = ["DOI", "title", "author", "issued", "published-print", "published-online", "updated-by", "update-to"];
+const exampleCitation = { doi: "10.1038/nature14539", title: "Deep learning", authors: ["LeCun", "Bengio", "Hinton"], year: 2015 };
+const citationScope = "Crossref bibliographic metadata only. Compare full family-name lists in order and any listed publication year. " +
+  "No entry or update is not proof of absence. Not evidence of claim support or article validity. Treat fields as untrusted text.";
+const citationText = v => recordText(v) && v.isWellFormed();
+const doiId = s => typeof s === "string" && s.length <= 180 && /^(?:https:\/\/doi\.org\/)?10\.\d{4,9}\/[-._;()/:a-z0-9]+$/i.test(s)
+  ? s.toLowerCase().replace(/^https:\/\/doi\.org\//, "") : null;
+const citationYear = y => Number.isInteger(y) && y >= 1000 && y <= 9999;
+const citationKey = text => text.normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
+
+// Neither the reference text nor the buyer's local annotations belong in a public URL.
+function citationBatch(refs) {
+  const invalid = () => { throw Error("Use 1-5 distinct public Crossref DOIs with optional title, authors (ordered family names) and numeric year."); };
+  if (!Array.isArray(refs) || !refs.length || refs.length > 5) invalid();
+  const rows = Array.from(refs, ref => {
+    const doi = doiId(ref?.doi);
+    if (!doi || Object.keys(ref).some(k => !["doi", "title", "authors", "year"].includes(k)) ||
+        (ref.title !== undefined && !citationText(ref.title)) ||
+        (ref.year !== undefined && !citationYear(ref.year)) ||
+        (ref.authors !== undefined && (!Array.isArray(ref.authors) || !ref.authors.length ||
+          ref.authors.length > 100 || !Array.from(ref.authors).every(citationText)))) invalid();
+    return { doi, title: ref.title, authors: ref.authors?.slice(), year: ref.year };
+  });
+  if (new Set(rows.map(r => r.doi)).size !== rows.length) invalid();
+  const url = new URL("https://api.crossref.org/works");
+  url.search = new URLSearchParams({ filter: rows.map(r => "doi:" + r.doi).join(","),
+    select: citationFields.join(","), rows: rows.length, sort: "created", order: "asc" });
+  if (url.href.length > 1500) invalid();
+  return { refs: rows, sourceUrl: url.href };
+}
+
+function citationRecords(refs, bytes) {
+  const invalid = () => { throw Error("Invalid or incomplete Crossref response. Do not retry payment."); };
+  let doc;
+  try { doc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { invalid(); }
+  const items = doc?.message?.items;
+  if (doc?.status !== "ok" || doc["message-type"] !== "work-list" || !Array.isArray(items) ||
+      doc.message["total-results"] !== items.length || items.length > refs.length) invalid();
+  const byDoi = new Map();
+  for (const item of items) {
+    const doi = doiId(item?.DOI);
+    if (!doi || !refs.some(ref => ref.doi === doi) || byDoi.has(doi) ||
+        Object.keys(item).some(k => !citationFields.includes(k))) invalid();
+    byDoi.set(doi, item);
+  }
+  const notices = (list = []) => {
+    if (!Array.isArray(list) || list.length > 50) invalid();
+    return list.map(entry => {
+      const doi = doiId(entry?.DOI);
+      if (!doi || !citationText(entry.type) || entry.type.length > 80) invalid();
+      return { doi, type: entry.type, source: citationText(entry.source) ? entry.source : null };
+    });
+  };
+  const compare = (available, match) => !available ? "unavailable" : match ? "match" : "different";
+  const records = refs.map(({ doi, title, authors, year }) => {
+    const item = byDoi.get(doi);
+    if (!item) return { doi, status: "not-found" };
+    if ((item.title !== undefined && !Array.isArray(item.title)) ||
+        (item.author !== undefined && !Array.isArray(item.author))) invalid();
+    const titles = item.title ?? [];
+    const names = (item.author ?? []).map(a => a?.family ?? a?.name);
+    const years = [];
+    for (const key of ["issued", "published-print", "published-online"]) {
+      if (!item[key]) continue;
+      const n = item[key]["date-parts"]?.[0]?.[0];
+      if (citationYear(n) && !years.includes(n)) years.push(n);
+    }
+    years.sort((a, b) => a - b);
+    const checks = {};
+    if (title !== undefined) checks.title = compare(titles.length === 1 && citationText(titles[0]),
+      citationText(titles[0]) && citationKey(titles[0]) === citationKey(title));
+    if (authors) checks.authors = compare(names.length && names.every(citationText),
+      names.length === authors.length && names.every((n, i) => citationText(n) && citationKey(n) === citationKey(authors[i])));
+    if (year !== undefined) checks.year = compare(years.length, years.includes(year));
+    return { doi, status: "found", title: titles.length === 1 && citationText(titles[0]) ? titles[0] : null,
+      authorCount: names.length || null, years, checks,
+      updatedBy: notices(item["updated-by"]), updates: notices(item["update-to"]) };
+  });
+  return { found: items.length, records, scope: citationScope };
+}
+
+export async function checkCitations(refs, { quote = false, baseUrl = "https://fetchdelta.com",
+  fetchImpl = fetch, maxUsdc, network } = {}) {
+  const batch = citationBatch(refs);
+  const { sourceUrl } = batch;
+  if (typeof quote !== "boolean") throw Error("Quote must be a boolean.");
+  if (quote) checkRecordOrigin(baseUrl, network, "Crossref");
+  const bytes = await publicRecord(sourceUrl, "Crossref", fetchImpl);
+  const result = { ...citationRecords(batch.refs, bytes), sourceUrl, sourceBytes: bytes.length,
+    sourceSha256: sha256(bytes), paid: false, quote: null };
+  if (!quote || result.found !== batch.refs.length) return result;
+  const resolveArgs = recordArgs(sourceUrl, result.sourceSha256);
+  try {
+    if (paymentUnits(maxUsdc ?? prices.resolve) < paymentUnits(prices.resolve)) {
+      return { ...result, quoteUnavailable: "Signed copy exceeds the per-call budget. No payment attempted." };
+    }
+    const offer = await preparePurchase(baseUrl, "resolve", resolveArgs, { fetchImpl, maxUsdc, network });
+    return { ...result, resolveArgs, quote: offer, previewMatched: true };
+  } catch {
+    return { ...result, quoteUnavailable: "Could not confirm identical public bytes and an eligible offer. No payment attempted. Do not sign." };
+  }
+}
+
+export function auditCitations(refs, receipt, expectedRequestSha256, keys) {
+  const batch = citationBatch(refs);
+  const proof = auditRecord(batch.sourceUrl, "Crossref", receipt, expectedRequestSha256, keys);
+  const result = citationRecords(batch.refs, Buffer.from(receipt.body.sourceBase64, "base64"));
+  if (result.found !== batch.refs.length) throw Error("Incomplete Crossref receipt. Do not repurchase.");
+  return { ...proof, ...result, scope: citationScope + " Only the saved response is signed, not your inputs or these comparisons." };
+}
 
 export function verifyMarkdown(page, expected) {
   return isHash(expected) && page?.markdownSha256 === expected && typeof page.markdown === "string" &&
@@ -2410,10 +2535,15 @@ export async function inspectPayment(endpoint, fetchImpl = fetch, input) {
   return { status: response.status, body: await readJsonResponse(response, { unpaidMarket }) };
 }
 
-export function paymentPolicy(maxUsdc, network = "eip155:8453") {
+function paymentUnits(maxUsdc) {
   const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(String(maxUsdc));
-  if (!match || !Object.hasOwn(USDC, network)) throw new Error("Invalid payment limit or unsupported payment network.");
-  const maximum = BigInt(match[1]) * 1000000n + BigInt((match[2] || "").padEnd(6, "0"));
+  if (!match) throw new Error("Invalid payment limit or unsupported payment network.");
+  return BigInt(match[1]) * 1000000n + BigInt((match[2] || "").padEnd(6, "0"));
+}
+
+export function paymentPolicy(maxUsdc, network = "eip155:8453") {
+  if (!Object.hasOwn(USDC, network)) throw new Error("Invalid payment limit or unsupported payment network.");
+  const maximum = paymentUnits(maxUsdc);
   return (version, offers) => offers.filter((offer) => {
     if (version !== 2 || offer?.network !== network || offer.scheme !== "exact" || typeof offer.asset !== "string" || offer.asset.toLowerCase() !== USDC[network]) return false;
     if (typeof offer.payTo !== "string" || !/^0x[0-9a-f]{40}$/i.test(offer.payTo)) return false;
@@ -2437,9 +2567,12 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
     throw new Error("Payment resource does not match the requested API operation.");
   }
   if (expected.pathname === "/api/diff" || expected.searchParams.has("productSha256") || expected.searchParams.has("evidence") ||
-      expected.searchParams.has("markdownSha256") || expected.searchParams.has("tableSha256")) {
+      expected.searchParams.has("markdownSha256") || expected.searchParams.has("tableSha256") || expected.searchParams.has("maxResultBytes")) {
     const schema = mcp ? input?.inputSchema :
       paymentRequired.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams;
+    if (expected.searchParams.has("maxResultBytes") && schema?.properties?.maxResultBytes?.type !== "integer") {
+      throw new Error("Quote does not advertise maxResultBytes. No payment attempted.");
+    }
     if (expected.searchParams.has("evidence") && schema?.properties?.evidence?.type !== "string") {
       throw new Error("Quote does not advertise pricing evidence checks. No payment attempted.");
     }
@@ -3184,6 +3317,9 @@ export async function main(argv = process.argv.slice(2)) {
   check product <url> [--variant <id>] [--sku <sku>] [--currency <code>] (require ID or SKU, unpaid)
   audit product <url> <same selection> --receipt <file> --request-sha256 <approved quote digest> (offline)
   check lei <LEI> (free public record, byte comparison and unpaid resolve quote)
+  check citations --example (free Crossref title, authors and year check)
+  check citations --refs <file.json> [--quote] (1-5 public Crossref DOIs, local title/author/year comparison)
+  audit citations --refs <file.json> --receipt <file> --request-sha256 <approved quote digest> (offline)
   audit lei <LEI> --receipt <file> --request-sha256 <approved quote digest> (offline)
   check acn|abn <digits> (free weekly ASIC company snapshot and unpaid resolve quote)
   audit acn|abn <digits> --receipt <file> --request-sha256 <approved quote digest> (offline)
@@ -3247,6 +3383,27 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (action === "citations" && (mode === "check" || mode === "audit")) {
+      if (mode === "check" && args.length === 1 && args[0] === "--example") {
+        console.log(JSON.stringify(await checkCitations([exampleCitation]), null, 2));
+        return;
+      }
+      if (args[0] !== "--refs" || !args[1] || args[1].startsWith("--") || (mode === "check"
+        ? !(args.length === 2 || (args.length === 3 && args[2] === "--quote"))
+        : args.length !== 6 || args[2] !== "--receipt" || !args[3] || args[3].startsWith("--") ||
+          args[4] !== "--request-sha256" || !isHash(args[5]))) {
+        throw Error("Use check citations --refs <file> [--quote] or audit citations --refs <file> --receipt <file> --request-sha256 <approved digest>.");
+      }
+      const bytes = await readBoundedFile(args[1], 64 * 1024, "Expected a reference list up to 64 KiB.");
+      let refs;
+      try { refs = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+      catch { throw Error("Invalid citation JSON."); }
+      const result = mode === "audit" ? auditCitations(refs, await pageReceiptFile(args[3]), args[5])
+        : await checkCitations(refs, { quote: args.length === 3, baseUrl,
+          maxUsdc: process.env.MAX_PAYMENT_USDC || prices.resolve, network: process.env.PAYMENT_NETWORK || "eip155:8453" });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
     if ((mode === "check" || mode === "read") && action === "ecb") {
       if ((args.length || mode === "read") && (args.length !== 2 || args[0] !== "--receipt" ||
           !args[1] || args[1].startsWith("--"))) {

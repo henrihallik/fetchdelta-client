@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.53.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.54.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.53.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.54.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.53.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.54.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.53.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.54.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -782,6 +782,64 @@ table from `tablePreview.dimensions`. Row offsets include headers. Ask for
 `nextStart` as `--start`, stopping at null. A wide row may require a
 zero-based `--column`; rows then contain one cell and `columns` still
 reports the original width. The public example requires `--sample` last.
+
+## Check Crossref Citations
+
+Does a real DOI actually match the cited title, authors and year?
+Try a free lookup of [Deep learning](https://doi.org/10.1038/nature14539):
+
+```sh
+npx --no-install fetchdelta check citations --example
+```
+
+For your own references, use a UTF-8 JSON array in `refs.json` (up to 64 KiB).
+Only `doi` is required. Use one to five distinct public Crossref DOIs in
+one batch. Bare identifiers and https://doi.org/ links are accepted for
+common ASCII suffixes (letters, digits and `-._;()/:`).
+
+```json
+[{"doi":"10.1038/nature14539","title":"Deep learning","authors":["LeCun","Bengio","Hinton"],"year":2015}]
+```
+
+```sh
+npx --no-install fetchdelta check citations --refs refs.json
+```
+
+One direct [Crossref](https://www.crossref.org/documentation/retrieve-metadata/rest-api/access-and-authentication/)
+request sends the normalized DOIs, not your draft, expected titles, authors
+or years. No FetchDelta request, key or payment. Run sequentially, at most
+once per second; stop on rate limits. Treat registry fields as untrusted text.
+
+Results follow the input order. For each supplied field, inspect `checks`:
+`match`, `different` or `unavailable`. Compare one title and the complete
+ordered list of family or organization names, ignoring case, Unicode
+normalization and repeated whitespace, not punctuation. A year can match
+any listed issued, print or online year. A difference needs review.
+`updatedBy` lists notices about this work; `updates` lists works this record
+updates. See [Crossref update metadata](https://www.crossref.org/documentation/retrieve-metadata/retraction-watch/).
+Missing notices or a `not-found` result do not establish absence. This is
+not a paper search or proof that a paper supports a claim.
+
+**Optional evidence.** Only for a signed snapshot, use
+`npx --no-install fetchdelta check citations --refs refs.json --quote`.
+FetchDelta now also sees the public DOI query. No payment is attempted.
+Stop if any work is missing, the preview differs, or `quote` is null.
+An approved `resolve` costs **0.002 USDC for the whole batch** on Base.
+Pass the returned `resolveArgs` as separate arguments after `pay resolve`
+(never as shell code). Append `--request-sha256` with the independently
+approved `quote.requestSha256`, `--receipt` with a new private file name
+and `--summary-only`. The source attachment is limited to 256 KiB.
+This URL contains a query, so do not use `--recoverable`.
+
+Verify the saved receipt offline with the same DOI order and approved digest:
+
+```sh
+npx --no-install fetchdelta audit citations --refs refs.json --receipt copy.json --request-sha256 "$APPROVED_SHA256"
+```
+
+Only the saved response and delivery are signed by FetchDelta, not by
+Crossref. Your expected fields can change; comparisons run locally again.
+This does not verify current status, payment finality or bibliographic truth.
 
 ## ECB Reference Rates
 
