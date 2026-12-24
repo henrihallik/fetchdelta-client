@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.45.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.45.1
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.45.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.45.1) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.45.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.45.1
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.45.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.45.1
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1133,6 +1133,8 @@ async function buyForecast(walletClient, account) {
 ```
 
 The [viem wallet](https://viem.sh/docs/actions/wallet/signTypedData) and its selected Base account above come from the caller. A compatible externally owned account with `address` and `signTypedData(data)` can also be used directly. Only one EIP-3009 USDC transfer is requested, valid for at most five minutes from creation. No approvals, wallet login or raw transactions. A compatible wallet can decline. Never pass both `signer` and `privateKey`.
+
+A directory URL without a target can be used to inspect a price, not to authorize a page or weather purchase. Provide a public `url` for pages or a location for weather. When a quote says `Price only.`, use the free preview and request new terms for the actual input. Never reuse a signature.
 
 Pass `receiptPath` to `payForRequest` to reserve a new owner-only file before signing. Without this option, JavaScript HTTP buyers must securely persist the returned receipt themselves. The CLI requires receipt storage for watch and GPU history purchases.
 

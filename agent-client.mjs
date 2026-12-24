@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.45.0";
+export const CLIENT_VERSION = "0.45.1";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -39,6 +39,21 @@ function validateBaseUrl(baseUrl) {
     throw new Error("API_BASE_URL must use HTTPS (HTTP is allowed for localhost).");
   }
   return url;
+}
+
+function pageTargets(action, urls) {
+  const { maxUrls } = PRODUCTS[action];
+  if (!Array.isArray(urls) || !urls.length || urls.length > maxUrls) {
+    throw new Error(`${action} needs 1${maxUrls > 1 ? ` to ${maxUrls}` : ""} URL(s).`);
+  }
+  return urls.map(value => {
+    const url = new URL(value);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+      throw new Error("Targets must be public HTTP(S) URLs without credentials.");
+    }
+    url.hash = "";
+    return url.href;
+  });
 }
 
 export function buildEndpoint(baseUrl, action, urls = []) {
@@ -141,17 +156,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     }
     urls = urls.slice(0, 1);
   }
-  if (!Array.isArray(urls) || !urls.length || urls.length > product.maxUrls) {
-    throw new Error(`${action} needs 1${product.maxUrls > 1 ? ` to ${product.maxUrls}` : ""} URL(s).`);
-  }
-  for (const value of urls) {
-    const url = new URL(value);
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
-      throw new Error("Targets must be public HTTP(S) URLs without credentials.");
-    }
-    url.hash = "";
-    endpoint.searchParams.append("url", url.toString());
-  }
+  for (const target of pageTargets(action, urls)) endpoint.searchParams.append("url", target);
   // Match the upgrade URLs handed to a buyer by HTTP and A2A.
   for (const key of ["companySha256", "productSha256"]) {
     const pin = endpoint.searchParams.get(key);
@@ -2045,9 +2050,21 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
   }
 }
 
+// JS callers may pass a directory URL directly, bypassing buildEndpoint.
+// Such a URL is useful to inspect prices, not to authorize a purchase.
+function purchaseProduct(endpoint) {
+  const action = endpoint.pathname.slice("/api/".length);
+  const product = PRODUCTS[action];
+  if (!Object.hasOwn(PRODUCTS, action) || product.path !== endpoint.pathname) throw new Error("Unknown paid operation.");
+  if (product.maxUrls) pageTargets(action, endpoint.searchParams.getAll("url"));
+  if (action === "weather") {
+    buildEndpoint(endpoint.origin, action, [...endpoint.searchParams].flatMap(([key, value]) => ["--" + key, value]));
+  }
+  return product;
+}
+
 function purchasePolicy(endpoint, maxUsdc, network) {
-  const product = Object.values(PRODUCTS).find(p => p.path === endpoint.pathname);
-  if (!product) throw new Error("Unknown paid operation.");
+  const product = purchaseProduct(endpoint);
   const budget = paymentPolicy(maxUsdc, network);
   const ceiling = paymentPolicy(product.price, network);
   return (version, offers) => ceiling(version, budget(version, offers));
@@ -2063,6 +2080,7 @@ function validRecordedPayment(product, { network, asset, amount, payTo }) {
 }
 
 function checkAuthorization(endpoint, paymentRequired, offer, mcp) {
+  if (paymentRequired.error?.startsWith("Price only.")) throw Error("Price only. Request a quote for the specific target before signing.");
   checkPaymentResource(endpoint, paymentRequired, mcp);
   const { extra, maxTimeoutSeconds } = offer;
   if (extra?.name !== (offer.network === "eip155:8453" ? "USD Coin" : "USDC") ||
@@ -2580,7 +2598,7 @@ export async function payForRequest(endpoint, {
 } = {}) {
   if (!signer && !privateKey) throw new Error("An authorized signer or privateKey is required for pay mode.");
   endpoint = validateBaseUrl(endpoint);
-  if (!Object.values(PRODUCTS).some(p => p.path === endpoint.pathname)) throw new Error("Unknown paid operation.");
+  purchaseProduct(endpoint);
   checkRecoveryOptions(endpoint, { recoverable, receiptPath, network });
   if (endpoint.searchParams.has("includeSource") && !receiptPath) throw new Error("Source purchases require a private receipt file.");
   if (endpoint.pathname === "/api/page-watch-30d" && endpoint.searchParams.has("productSha256") && !receiptPath) {
