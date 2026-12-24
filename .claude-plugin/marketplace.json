@@ -7,7 +7,7 @@
     {
       "name": "fetchdelta",
       "source": "./",
-      "description": "Compare agent cards, GPU costs and price tables, find weather windows and research x402 demand. Free previews; purchases need separate USDC authorization."
+      "description": "Compare GPU rental prices, weather forecasts and agent cards. Read ECB exchange rates, convert a URL to Markdown, extract HTML tables or study x402 demand. Free previews; purchases need USDC approval."
     }
   ]
 }

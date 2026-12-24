@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "fetchdelta",
-  "version": "1.35.0",
-  "description": "Compare agent cards, GPU costs and price tables, find weather windows and research x402 demand. Free previews; purchases need separate USDC authorization.",
+  "version": "1.35.1",
+  "description": "Compare GPU rental prices, weather forecasts and agent cards. Read ECB exchange rates, convert a URL to Markdown, extract HTML tables or study x402 demand. Free previews; purchases need USDC approval.",
   "author": {
     "name": "FetchDelta",
     "url": "https://fetchdelta.com"
