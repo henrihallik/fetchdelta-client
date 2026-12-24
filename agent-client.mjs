@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.42.0";
+export const CLIENT_VERSION = "0.43.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -58,6 +58,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
         key === "model" ? action !== "gpu-history" && /^[a-z0-9][a-z0-9-]{0,47}$/i.test(value) : action === "gpu-prices" && (
         (key === "market" && ["spot", "on_demand"].includes(value)) ||
         (key === "placement" && ["any", "single_node"].includes(value)) ||
+        (key === "area" && ["eu", "us"].includes(value)) ||
         (["gpus", "minVram", "hours"].includes(key) && /^[1-9]\d{0,3}$/.test(value) &&
           Number(value) <= (key === "hours" ? 8760 : 1024)));
       if (!urls[i].startsWith("--") || !valid || endpoint.searchParams.has(key)) throw new Error("Invalid or repeated GPU option.");
@@ -434,6 +435,21 @@ function matchesGpuModel(requested, row) {
     (["a100", "v100"].includes(family) && key === family + "-" + row.vramGb));
 }
 
+// The standalone CLI checks labels independently of Worker responses.
+export const gpuLocations = {
+  eu: new Set([
+    "Austria", "Belgium", "Bulgaria", "Croatia", "Cyprus", "Czechia", "Denmark", "Estonia", "Finland",
+    "France", "Germany", "Greece", "Hungary", "Ireland", "Italy", "Latvia", "Lithuania", "Luxembourg",
+    "Malta", "Netherlands", "Poland", "Portugal", "Romania", "Slovakia", "Slovenia", "Spain", "Sweden",
+    "Frankfurt, Germany", "Helsinki, Finland", "Maastricht, Netherlands", "Paris, France", "Sines, Portugal",
+  ]),
+  us: new Set([
+    "US", "USA", "United States", "Georgia, USA", "Grand Rapids, MI, US", "Midwest, United States",
+    "Minneapolis, MN, United States", "New York, United States", "North Texas, USA", "S. California, USA",
+    "Texas, United States", "Utah, USA", "Virginia, USA",
+  ]),
+};
+
 function matchesGpuWorkload(endpoint, result, rows) {
   const params = endpoint.searchParams;
   const q = result.query;
@@ -442,15 +458,18 @@ function matchesGpuWorkload(endpoint, result, rows) {
     q.gpus === Number(params.get("gpus") ?? 1) && q.hours === Number(params.get("hours") ?? 24) &&
     q.market === (params.get("market") ?? "on_demand") &&
     q.minVram === (params.has("minVram") ? Number(params.get("minVram")) : null) &&
-    q.placement === placement && validGpuRows(q, rows);
+    q.placement === placement && q.area === (params.get("area") ?? undefined) &&
+    (!q.area || (result.benchmark === null && result.dailyIndex === null)) && validGpuRows(q, rows);
 }
 
 function validGpuRows(q, rows) {
   return Number.isInteger(q.gpus) && q.gpus > 0 && q.gpus <= 1024 &&
     Number.isInteger(q.hours) && q.hours > 0 && q.hours <= 8760 &&
     ["any", "single_node"].includes(q.placement) && ["on_demand", "spot"].includes(q.market) &&
+    (q.area === undefined || Object.hasOwn(gpuLocations, q.area)) &&
     Array.isArray(rows) && rows.length > 0 &&
     rows.every(row => matchesGpuModel(q.model, row) && row.market === q.market &&
+      (!q.area || (typeof row.region === "string" && row.region.length > 0 && gpuLocations[q.area].has(row.location))) &&
       Number.isFinite(row.vramGb) && row.vramGb > 0 && row.vramGb >= (q.minVram ?? 0) &&
       Number.isSafeInteger(row.unitGpus) && row.unitGpus > 0 && row.units === Math.ceil(q.gpus / row.unitGpus) &&
       (q.placement !== "single_node" || row.units === 1));
@@ -1530,6 +1549,7 @@ export function verifyGpuOffers(body, bytes) {
         row.providerId !== p.provider_id || row.provider !== p.provider_name ||
         row.sourceUrl !== new URL(p.provider_url).href || row.confirmedAt !== new Date(p.checked_at).toISOString() ||
         row.region !== (p.regions.length === 1 ? p.regions[0].id : null) ||
+        (row.location !== undefined && (p.regions.length !== 1 || row.location !== p.regions[0].location)) ||
         row.model !== model || row.vramGb !== p.vram_gb || row.unitGpus !== p.gpu_count ||
         row.unit !== (p.gpu_count === 1 ? "per_gpu" : "per_node") ||
         row.usdPerGpuHour !== p.price_per_hour || row.unitUsdPerHour !== rate ||
@@ -2537,7 +2557,7 @@ export async function main(argv = process.argv.slice(2)) {
   audit delivery --receipt <file> [--request-sha256 <hash from prepare>] [--sample] (offline)
   audit seller --receipt <file> (offline)
   audit market --receipt <file> (offline, full report or category scout)
-  preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node]
+  preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node] [--area eu|us]
   audit gpu [same options, or --receipt <gpu-prices-receipt>] (read-only)
   audit pricing-snapshot --receipt <file> (offline)
   compare pricing-snapshot --receipt <file> (offline)
