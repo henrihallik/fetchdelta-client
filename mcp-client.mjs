@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import {
   buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview, checkWatchPoll,
   CLIENT_VERSION, checkRequestPin, checkSellerHost, createBuyer, finishPurchase, marketPreviewArgs, pinPriceEvidence,
-  checkRecoveryOptions, newRecovery,
+  checkRecoveryOptions, newRecovery, pageReceiptSummary,
   pagePreviewArgs, pinDiff, pinQa, prices, purchaseArgs, qaRequest, quoteChecker, readQaRecord, reserveReceipt, unpackGpu,
 } from "./agent-client.mjs";
 
@@ -238,6 +238,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect page-watch-30d <url> [url...] --product-sha256 <hash[,hash...]>
   inspect|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash> | --product-sha256 <hash>] [--receipt <file>]
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
+  pay resolve: append --summary-only after --receipt <file>. Use fetchdelta read page to read it offline.
   prepare <action> [same arguments as inspect] (unpaid, checked MCP tool, arguments and amount)
   pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>] [--recoverable]
   --recoverable requires a private receipt; only GPU, weather and market on FetchDelta Base.
@@ -280,7 +281,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       const recoverable = mode === "pay" && args.at(-1) === "--recoverable";
       if (recoverable) args.pop();
       if (args.includes("--recoverable")) throw Error("Use --recoverable only once, last on an eligible MCP pay command.");
-      const { urls: options, receiptPath, expectedRequestSha256 } = purchaseArgs(mode, args);
+      const { urls: options, receiptPath, expectedRequestSha256, summary } = purchaseArgs(mode, args, action);
       const urls = action === "data-qa" ? await readQaRecord(options) : options;
       const limits = { maxUsdc: process.env.MAX_PAYMENT_USDC || prices[action], network: process.env.PAYMENT_NETWORK || "eip155:8453" };
       if (mode === "inspect") result = await inspectMcp(client, baseUrl, action, urls);
@@ -288,6 +289,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       else result = await payMcp(client, baseUrl, action, urls, {
         ...limits, privateKey: process.env.EVM_PRIVATE_KEY, receiptPath, expectedRequestSha256, recoverable,
       });
+      if (summary) result = pageReceiptSummary(result, receiptPath);
     }
     console.log(JSON.stringify(result, null, 2));
   } catch (error) {

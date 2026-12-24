@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.43.0";
+export const CLIENT_VERSION = "0.44.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -1227,6 +1227,59 @@ export function auditPageObservation(page, expectedUrl, { source, sample = false
     ...(bundled && { bundledSourceVerified: true }), kid, ...claims };
 }
 
+// Read the signed text, not unbound titles, suggested regions or link labels.
+// Offsets are UTF-16 indices, as in previewStart and String.slice.
+export function readPageText(receipt, url, { start = 0, chars = 4096, find, sample = false, trustedKey } = {}) {
+  const { body, deliveryError, previewMarkdownSha256 } = receipt || {};
+  if (deliveryError || typeof sample !== "boolean" ||
+      (previewMarkdownSha256 !== undefined && previewMarkdownSha256 !== body?.markdownSha256)) {
+    throw new Error("Unusable page receipt. Do not repurchase.");
+  }
+  const proof = auditPageObservation(body, url, { sample, trustedKey });
+  const text = body.markdown;
+  if (!text.isWellFormed()) throw Error("Invalid page text. Do not repurchase.");
+  const split = at => at > 0 && at < text.length && /[\ud800-\udbff]/.test(text[at - 1]) &&
+    /[\udc00-\udfff]/.test(text[at]);
+  if (!Number.isSafeInteger(start) || start < 0 || start > text.length || split(start) ||
+      !Number.isInteger(chars) || chars < 2 || chars > 8000 ||
+      (find !== undefined && (typeof find !== "string" || !find.trim() || find.length > Math.min(chars, 512) ||
+        /[\ud800-\udfff]/u.test(find)))) {
+    throw new Error("Use a valid UTF-16 start, 2-8000 chars and optionally a literal fitting both 512 and chars.");
+  }
+  const info = { sample, observationVerified: true, fetchedAt: proof.fetchedAt,
+    markdownSha256: proof.markdownSha256, observationSha256: proof.observationSha256, totalChars: text.length };
+  if (find !== undefined) {
+    const at = text.indexOf(find, start);
+    if (at < 0) return { ...info, match: null, nextSearchStart: null };
+    const next = text.indexOf(find, at + 1);
+    info.match = { start: at, end: at + find.length };
+    info.nextSearchStart = next < 0 ? null : next;
+    start = Math.max(0, at - Math.floor((chars - find.length) / 2));
+    if (split(start)) start++;
+  }
+  let end = Math.min(start + chars, text.length);
+  if (split(end)) end--;
+  return { ...info, start, end, nextStart: end < text.length ? end : null, text: text.slice(start, end) };
+}
+
+async function readPageFile(args) {
+  const usage = "Use read page --receipt <file> --url <requested-url> [--start N] [--chars N] [--find <literal>] [--sample].";
+  const opts = { sample: args.at(-1) === "--sample" };
+  if (opts.sample) args.pop();
+  if (args[0] !== "--receipt" || !args[1] || args[2] !== "--url" || !args[3] || args.length % 2) throw Error(usage);
+  const keys = new Map([["--start", "start"], ["--chars", "chars"], ["--find", "find"]]);
+  for (let i = 4; i < args.length; i += 2) {
+    const key = keys.get(args[i]);
+    if (!key || Object.hasOwn(opts, key) || (key !== "find" && !/^(?:0|[1-9]\d*)$/.test(args[i + 1]))) throw Error(usage);
+    opts[key] = key === "find" ? args[i + 1] : Number(args[i + 1]);
+  }
+  const bytes = await readBoundedFile(args[1], 32 * 1024 * 1024, "Expected a page receipt up to 32 MiB.");
+  let receipt;
+  try { receipt = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  catch { throw Error("Invalid page receipt JSON."); }
+  return readPageText(receipt, args[3], opts);
+}
+
 function sourceMatches(page, expected, url) {
   return isHash(expected) && typeof url === "string" && page?.url === url && page.sourceSha256 === expected &&
     Number.isSafeInteger(page.sourceBytes) && page.sourceBytes > 0 &&
@@ -2072,8 +2125,14 @@ export function checkRequestPin(endpoint, qaPin, expectedRequestSha256) {
   }
 }
 
-export function purchaseArgs(mode, args) {
+export function purchaseArgs(mode, args, action) {
+  const summary = args.at(-1) === "--summary-only";
+  if (summary) args = args.slice(0, -1);
   const index = args.findIndex(v => v === "--receipt" || v === "--request-sha256");
+  if (args.includes("--summary-only") || (summary &&
+      (mode !== "pay" || action !== "resolve" || index < 0 || !args.includes("--receipt")))) {
+    throw new Error("Use --summary-only once, last on pay resolve with --receipt <file>.");
+  }
   if (index < 0) return { urls: args };
   const options = { urls: args.slice(0, index) };
   for (let i = index; i < args.length; i += 2) {
@@ -2086,7 +2145,13 @@ export function purchaseArgs(mode, args) {
       throw new Error("Only pay accepts --request-sha256 <64 lowercase hex> and --receipt <file>, once each at the end.");
     }
   }
+  if (summary) options.summary = true;
   return options;
+}
+
+export function pageReceiptSummary(receipt, receiptPath) {
+  return { receiptFile: receiptPath, status: receipt.status, transaction: receipt.payment.transaction,
+    markdownSha256: receipt.body.markdownSha256, totalChars: receipt.body.markdown?.length };
 }
 
 // A signed request can settle even when the response never reaches us. Sync
@@ -2566,6 +2631,8 @@ export async function main(argv = process.argv.slice(2)) {
   audit product-offers --receipt <pinned-resolve-receipt> (offline, page-declared prices only)
   audit product-watch --receipt <private-watch-receipt> (offline, initial offers only)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
+  read page --receipt <file> --url <requested-url> [--start N] [--chars N] [--find <literal>] [--sample] (offline)
+  pay resolve: append --summary-only after --receipt <file> to omit page content from stdout.
   audit page --receipt <file> --url <requested-url> [--source <original-bytes> | --extract-source <new-file>] [--sample] (offline)
     observationSha256 covers the compact signed JWS, with no trailing newline. No timestamp request is sent.
   inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash> | --product-sha256 <hash>] [--receipt <file>]
@@ -2593,6 +2660,10 @@ Watch purchases require --receipt. The private token is stored with mode 0600.
 Paid calls need: npm install --ignore-scripts @x402/fetch@2.34.0 @x402/evm@2.34.0 viem@2.58.14
 Environment: API_BASE_URL (default https://fetchdelta.com), EVM_PRIVATE_KEY,
 MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).`);
+      return;
+    }
+    if (mode === "read" && action === "page") {
+      console.log(JSON.stringify(await readPageFile(args), null, 2));
       return;
     }
     if (mode === "recover") {
@@ -2857,7 +2928,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     const recoverable = mode === "pay" && args.at(-1) === "--recoverable";
     if (recoverable) args.pop();
     if (args.includes("--recoverable")) throw Error("Use --recoverable only once, last on an eligible HTTP pay command.");
-    const { urls, receiptPath, expectedRequestSha256 } = purchaseArgs(mode, args);
+    const { urls, receiptPath, expectedRequestSha256, summary } = purchaseArgs(mode, args, action);
     const input = action === "data-qa" ? await readQaRecord(urls) : undefined;
     const endpoint = buildEndpoint(baseUrl, action, input ? [] : urls);
     if (mode === "inspect") {
@@ -2873,6 +2944,10 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       maxUsdc: process.env.MAX_PAYMENT_USDC || PRODUCTS[action].price,
       network: process.env.PAYMENT_NETWORK || "eip155:8453",
     });
+    if (summary) {
+      console.log(JSON.stringify(pageReceiptSummary(receipt, receiptPath), null, 2));
+      return;
+    }
     const { access, sourceBase64, ...body } = receipt.body;
     if (action === "gpu-history") delete body.archive.data;
     console.log(JSON.stringify({ ...receipt, body, ...(receiptPath ? { receiptFile: receiptPath } : {}) }, null, 2));

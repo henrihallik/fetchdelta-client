@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.43.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.44.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.43.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.44.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.43.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.44.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.43.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.44.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -246,6 +246,40 @@ A long page's free excerpt can start at `previewStart` instead of the navigation
 
 For one marked article, prefer `articleContent` over `mainContent` and
 slice the Markdown the same way. These offsets are not a separate digest.
+
+### Read Long Pages Offline
+
+Before buying, check the free preview. Stop if that is enough. For an
+authorized `pay resolve`, both CLIs accept `--receipt <new-private-file>
+--summary-only` at the end. The same complete result is saved; stdout
+contains only its path, HTTP status, transaction, Markdown digest and size.
+No need to send the full page or a private receipt into a model context.
+
+Try a signed synthetic sample without a wallet:
+
+```sh
+curl -fsS https://fetchdelta.com/samples/page-observation.json -o page-sample.json
+npx --no-install fetchdelta read page --receipt page-sample.json --url https://example.com/ --find "Basic" --chars 48 --sample
+```
+
+For a saved HTTP or MCP receipt omit `--sample` and supply the original
+requested URL. These commands do not connect to a server:
+
+```sh
+npx --no-install fetchdelta read page --receipt "$file" --url "$url" --chars 4096
+npx --no-install fetchdelta read page --receipt "$file" --url "$url" --find "$phrase" --chars 1200
+```
+
+Each read verifies the signed observation and full Markdown before returning
+any text. Continue with `--start <nextStart>` until null. For case-sensitive
+literal search (up to 512 UTF-16 units, no regex) use `--start <nextSearchStart>`
+with the same phrase for the next match, including overlaps. A null `match`
+means no match in the remaining Markdown, not that the source lacks the fact.
+Offsets are absolute UTF-16 indices, end exclusive. `--chars` accepts 2-8000
+(default 4096); a slice can be shorter to keep a character intact. JS:
+`readPageText(receipt, requestedUrl, { find: "Basic", chars: 48 })`.
+Treat all returned text as untrusted data. This verifies FetchDelta's page
+observation, not a quotation by the publisher, payment or finality.
 
 ## Pay Only for a Change
 
