@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.51.0";
+export const CLIENT_VERSION = "0.52.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -2118,6 +2118,36 @@ function forecastSpanMatches(data) {
     Number.isInteger(data.remainingHoursToday) && data.remainingHoursToday >= 0 && data.remainingHoursToday <= 25;
 }
 
+function checkedForecastCoverage({ fieldCoverage, event, firstDate, lastDate, todayDate, remainingHoursToday }) {
+  if (fieldCoverage === undefined) return; // Older servers make no field-level promise.
+  const counts = (fields, hours) => {
+    const entries = ["tempC", "windKph", "precipPct", "dewPointC", "humidityPct", "pressureHpa",
+      "windDeg", "gustKph", "cloudPct", "precipMm", "weatherCode", "condition"].map(field => {
+      const count = fields?.[field];
+      if (!Number.isInteger(count) || count < 0 || count > hours ||
+          (["tempC", "windKph", "precipPct"].includes(field) && count !== hours)) {
+        throw new Error("Invalid forecast field coverage.");
+      }
+      return [field, count];
+    });
+    return Object.fromEntries(entries);
+  };
+  const dates = field => {
+    const values = fieldCoverage?.daily?.[field];
+    const start = remainingHoursToday ? todayDate : firstDate;
+    if (!Array.isArray(values) || values.length > 8 || !values.every((date, i) =>
+      typeof date === "string" && Number.isFinite(utcDay(date)) && date >= start && date <= lastDate &&
+      (!i || date > values[i - 1]))) throw new Error("Invalid daily forecast coverage.");
+    return values;
+  };
+  if (!event && fieldCoverage?.eventHourly !== undefined) throw new Error("Unexpected event coverage.");
+  return {
+    hourly: counts(fieldCoverage?.hourly, 48),
+    daily: { totalPrecipMm: dates("totalPrecipMm"), maxGustKph: dates("maxGustKph") },
+    ...(event && { eventHourly: counts(fieldCoverage.eventHourly, event.hours) }),
+  };
+}
+
 export function checkWeatherPreview(preview, endpoint) {
   if (preview?.place?.kind === "station" && preview.place.matches > 1) {
     throw new Error("Multiple station matches. Preview the intended DWD station ID from place.choices before payment.");
@@ -2135,6 +2165,7 @@ export function checkWeatherPreview(preview, endpoint) {
       !forecastSpanMatches(preview) || Date.parse(preview.todayDate + "T00:00:00Z") !== Date.parse(preview.firstDate) - 86400000) {
     throw new Error("No usable 48-hour weather forecast.");
   }
+  const fieldCoverage = checkedForecastCoverage(preview);
   if (!endpoint) return;
   checkCutoff(endpoint, preview);
   const pinned = endpoint.searchParams.get("edition");
@@ -2151,6 +2182,7 @@ export function checkWeatherPreview(preview, endpoint) {
     todayDate, remainingHoursToday, firstDate, lastDate, limits, windowCount, event, observation, offer } = preview;
   return { station, place, issuedAt, settleBefore, edition, forecastStart, forecastEnd, hours: offer.hours,
     dailyTimezone, todayDate, remainingHoursToday, firstDate, lastDate, days: offer.days, limits, windowCount,
+    ...(fieldCoverage && { fieldCoverage }),
     ...(event && { event }), ...(observation && { observation: { station: observation.station,
       provider: observation.provider, observedAt: observation.observedAt, fields: observation.fields } }) };
 }

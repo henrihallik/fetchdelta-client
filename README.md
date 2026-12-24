@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.51.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.52.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.51.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.52.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.51.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.52.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.51.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.52.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1021,6 +1021,15 @@ a `weather` summary from the same free preview that pinned the quote. Check
 `dailyTimezone`, dates, limits, optional event or observation metadata
 and `settleBefore` before authorizing. The preview is not a delivery proof.
 Keep the approved `requestSha256` separately. Don't buy if the preview suffices.
+
+Use `weather.fieldCoverage` to skip forecasts that lack a needed value.
+`hourly` counts non-null entries per field in the next 48 full hours. For
+precipitation amounts require `hourly.precipMm === 48`; `precipPct` is a
+probability, not an amount. For a fixed event compare `eventHourly.precipMm`
+with `weather.event.hours`, including partial overlaps. For daily totals
+or gusts check the requested local dates in `daily.totalPrecipMm` or
+`daily.maxGustKph`. Today covers the remaining full hours only. Missing
+coverage metadata means unknown. Keep the approved edition pinned.
 
 On an authorized HTTP or MCP weather purchase, append
 `--request-sha256 "$APPROVED_SHA" --receipt forecast.json --summary-only`
