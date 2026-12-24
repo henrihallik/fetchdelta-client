@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.40.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.41.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.40.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.41.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.40.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.41.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.40.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.41.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -380,6 +380,39 @@ Stop if `productPreview` is absent, its name or currency is unexpected, or
 it does not cover the task. `count` is the number of offers, not units in
 stock. If availability is required for every offer, require
 `availabilityCount === count`. A demo is not evidence about real inventory.
+
+### Check a Specific Variant
+
+For a quote on a particular item, check a known SKU or variant ID **before**
+authorizing payment. Keep IDs as exact strings. These are demo values;
+if the listing changes, stop. No private key, signature or purchase:
+
+```sh
+url='https://fifi.liquid.mock.shop/products/salt-cellar'
+npx --no-install fetchdelta check product "$url" --variant 9400000000002 --sku FIFI-SALT-CELLAR-OLIVE --currency CAD
+```
+
+Provide at least one of `--variant`, `--sku`; `--currency` is optional.
+The client matches all supplied fields on the same declared offer before
+asking for a 402 quote. It returns `requested` and `declared` side by side,
+`resolveArgs` and `quote.requestSha256`. Keep that digest and your original
+selection. Your selection stays local. The digest pins **all** offers,
+not the choice between them. Check the product name and coverage too.
+
+With HTTP, MCP or A2A compare `productPreview.identities` yourself. Never
+substitute the first row or combine a SKU and ID from separate rows.
+An absent ID means unknown, not out of stock. The page's live selector,
+destination, warehouse inventory and supplier are not checked.
+
+After an authorized, pinned resolve, verify the signed receipt offline
+and return just the requested row. Reuse the original criteria, not values
+copied from a result. A mismatch is not a reason to pay again.
+
+```sh
+npx --no-install fetchdelta audit product "$url" --variant 9400000000002 --sku FIFI-SALT-CELLAR-OLIVE --currency CAD --receipt item.json --request-sha256 "$approved"
+```
+
+### Buy a Pinned Product Observation
 
 Only with separate approval for **0.002 USDC** on Base, use `pay` with
 the same arguments, the approved `--request-sha256` and a private receipt.

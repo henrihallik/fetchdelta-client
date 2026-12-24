@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.40.0";
+export const CLIENT_VERSION = "0.41.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -1114,6 +1114,9 @@ const currencyCode = v => typeof v === "string" && /^[A-Z]{3}$/.test(v);
 const availabilityStates = new Set(["InStock", "OutOfStock", "BackOrder", "Discontinued", "InStoreOnly", "LimitedAvailability",
   "OnlineOnly", "PreOrder", "PreSale", "SoldOut", "Reserved", "MadeToOrder"]);
 const offerFields = ["name", "sku", "variant", "price", "currency", "availability", "priceValidUntil"];
+const variantId = v => typeof v === "string" && /^[1-9][0-9]{0,23}$/.test(v);
+const validIdentity = (o, count) => (o.sku === null || offerLabel(o.sku, 96)) && (o.variant === null || variantId(o.variant)) &&
+  (count === 1 || (o.variant && o.sku));
 
 export function verifyProductOffers(page, expected) {
   if (!isHash(expected) || page?.productSha256 !== expected || page.status !== 200 || page.url !== page.finalUrl ||
@@ -1126,9 +1129,8 @@ export function verifyProductOffers(page, expected) {
   const skus = new Set(), variants = new Set(), rows = [];
   for (const o of offers) {
     if (!o || Object.keys(o).length !== offerFields.length || !offerFields.every(k => Object.hasOwn(o, k)) ||
-        !offerLabel(o.name) || (o.sku !== null && !offerLabel(o.sku, 96)) || skus.has(o.sku) || variants.has(o.variant) ||
-        (o.variant !== null && (typeof o.variant !== "string" || !/^[1-9][0-9]{0,23}$/.test(o.variant))) ||
-        (offers.length > 1 && (!o.variant || !o.sku)) || typeof o.price !== "string" ||
+        !offerLabel(o.name) || !validIdentity(o, offers.length) || skus.has(o.sku) || variants.has(o.variant) ||
+        typeof o.price !== "string" ||
         !/^(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,6})?$/.test(o.price) || !Number(o.price) ||
         !currencyCode(o.currency) || o.currency !== offers[0].currency ||
         (o.availability !== null && !availabilityStates.has(o.availability))) return false;
@@ -1230,6 +1232,68 @@ function checkProductPreview(page, target, pin, watch = false) {
       (watch && (info.watchable !== true || info.availabilityCount !== info.count))) {
     throw new Error("Product offers missing or changed. No payment attempted.");
   }
+}
+
+function validateSelection(target, selection) {
+  checkProductUrl(target);
+  if (!selection || typeof selection !== "object" || Array.isArray(selection) ||
+      !Object.keys(selection).some(k => k === "sku" || k === "variant") ||
+      !Object.entries(selection).every(([k, v]) => k === "sku" ? offerLabel(v, 96) :
+        k === "variant" ? variantId(v) : k === "currency" && currencyCode(v))) {
+    throw Error("Specify an exact variant ID or SKU, optionally both, and an optional three-letter currency.");
+  }
+}
+
+function selectOffer(rows, selection, currency, failure) {
+  const matches = rows.filter(row => (selection.variant === undefined || row.variant === selection.variant) &&
+    (selection.sku === undefined || row.sku === selection.sku));
+  if (matches.length !== 1 || (selection.currency !== undefined && currency !== selection.currency)) {
+    throw Error("No unique matching declared offer. Availability unknown. " + failure);
+  }
+  return matches[0];
+}
+
+// Keep the buyer's selection local. The existing paid URL pins the whole offer set.
+export async function checkProduct(target, selection, {
+  baseUrl = "https://fetchdelta.com", fetchImpl = fetch, maxUsdc = prices.resolve, network = "eip155:8453",
+} = {}) {
+  validateSelection(target, selection);
+  if (validateBaseUrl(baseUrl).origin !== "https://fetchdelta.com" || network !== "eip155:8453") {
+    throw Error("Product checks require the FetchDelta Base mainnet offer.");
+  }
+  const page = await previewPage(baseUrl, target, fetchImpl);
+  const pin = page?.productPreview?.productSha256;
+  if (!isHash(pin)) throw Error("No pinned product preview. No payment attempted.");
+  checkProductPreview(page, target, pin);
+  const { identities, count, currency, name, availabilityCount } = page.productPreview;
+  if (!Array.isArray(identities) || identities.length !== count ||
+      !identities.every(o => o && Object.keys(o).length === 2 && validIdentity(o, count)) ||
+      new Set(identities.map(o => o.sku)).size !== count || new Set(identities.map(o => o.variant)).size !== count) {
+    throw Error("Missing or ambiguous product identities. No payment attempted.");
+  }
+  const declared = selectOffer(identities, selection, currency, "No payment attempted.");
+  const resolveArgs = [target, "--product-sha256", pin];
+  const endpoint = buildEndpoint(baseUrl, "resolve", resolveArgs);
+  const check = quoteChecker(endpoint, maxUsdc, network);
+  const quote = { ...check(await inspectPayment(endpoint, fetchImpl)), method: "GET", url: endpoint.href };
+  return { paid: false, requested: selection, declared, name, currency, count, availabilityCount,
+    productSha256: pin, resolveArgs, quote,
+    scope: "Page declarations only. Not a live selector, stock count or supplier confirmation." };
+}
+
+export function auditProduct(target, selection, receipt, expectedRequestSha256, { deliveryPublicKey } = {}) {
+  validateSelection(target, selection);
+  const { body, previewProductSha256: pin } = receipt || {};
+  if (body?.url !== target || !verifyProductOffers(body, pin) || !isHash(expectedRequestSha256) ||
+      expectedRequestSha256 !== requestSha256(buildEndpoint("https://fetchdelta.com", "resolve", [target, "--product-sha256", pin]))) {
+    throw Error("Product receipt does not match the approved request. Do not repurchase.");
+  }
+  const proof = auditDelivery(receipt, { trustedKey: deliveryPublicKey, expectedRequestSha256 });
+  if (proof.path !== "/api/resolve" || proof.status !== 200) throw Error("Unexpected product delivery. Do not repurchase.");
+  const offer = selectOffer(body.product.offers, selection, body.product.offers[0].currency, "Do not repurchase.");
+  return { requested: selection, offer, url: target, fetchedAt: body.fetchedAt, productSha256: pin,
+    requestSha256: proof.requestSha256, deliveryVerified: true, finalityChecked: false,
+    scope: "Signed FetchDelta delivery of a declared offer, not verification by a merchant or supplier." };
 }
 
 export async function checkPagePins(endpoint, preview) {
@@ -2430,6 +2494,8 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`FetchDelta client ${CLIENT_VERSION} (Node.js 22+)
   discover
   preview <url> [--include-source]
+  check product <url> [--variant <id>] [--sku <sku>] [--currency <code>] (require ID or SKU, unpaid)
+  audit product <url> <same selection> --receipt <file> --request-sha256 <approved quote digest> (offline)
   check lei <LEI> (free public record, byte comparison and unpaid resolve quote)
   audit lei <LEI> --receipt <file> --request-sha256 <approved quote digest> (offline)
   check acn|abn <digits> (free weekly ASIC company snapshot and unpaid resolve quote)
@@ -2516,6 +2582,31 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (action === "product" && (mode === "check" || mode === "audit")) {
+      const [target, ...flags] = args;
+      const options = new Map();
+      const allowed = ["--variant", "--sku", "--currency", ...(mode === "audit" ? ["--receipt", "--request-sha256"] : [])];
+      for (let i = 0; i < flags.length; i += 2) {
+        const key = flags[i], value = flags[i + 1];
+        if (!allowed.includes(key) || options.has(key) || !value || value.startsWith("--")) throw Error("Invalid product arguments.");
+        options.set(key, value);
+      }
+      const selection = {};
+      for (const key of ["variant", "sku", "currency"]) {
+        if (options.has("--" + key)) selection[key] = options.get("--" + key);
+      }
+      if (mode === "audit") {
+        if (!options.has("--receipt") || !isHash(options.get("--request-sha256"))) {
+          throw Error("Product audit requires --receipt and the approved --request-sha256.");
+        }
+        const receipt = JSON.parse(await readFile(options.get("--receipt"), "utf8"));
+        console.log(JSON.stringify(auditProduct(target, selection, receipt, options.get("--request-sha256")), null, 2));
+      } else {
+        console.log(JSON.stringify(await checkProduct(target, selection, { baseUrl,
+          maxUsdc: process.env.MAX_PAYMENT_USDC || prices.resolve, network: process.env.PAYMENT_NETWORK || "eip155:8453" }), null, 2));
+      }
+      return;
+    }
     const company = ["lei", "acn", "abn"].includes(action);
     if (mode === "check" && company) {
       if (args.length !== 1) throw Error("Use check lei|acn|abn <identifier>.");
