@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.47.0";
+export const CLIENT_VERSION = "0.48.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -1322,6 +1322,89 @@ export async function checkPage(target, {
   return { ...result, resolveArgs, quote };
 }
 
+const ecbUrl = "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html";
+const ecbCurrencies = "USD JPY CZK DKK GBP HUF PLN RON SEK CHF ISK NOK TRY AUD BRL CAD CNY HKD IDR ILS INR KRW MXN MYR NZD PHP SGD THB ZAR".split(" ");
+const ecbHeaders = ["Currency", "Currency", "Spot", "Chart"];
+const ecbScope = {
+  source: "Source: ECB statistics.", url: ecbUrl, base: "EUR",
+  scope: "Units per EUR, for information only. Not transaction rates. The ECB publishes the figures free of charge.",
+};
+
+function referenceDate(label, fetchedAt) {
+  if (typeof label !== "string" || !/^\d{1,2} [A-Z][a-z]+ \d{4}$/.test(label) ||
+      typeof fetchedAt !== "string" || !Number.isFinite(Date.parse(fetchedAt))) return null;
+  const date = new Date(label + " 00:00:00 UTC");
+  if (!Number.isFinite(date.getTime()) || date.toLocaleDateString("en-GB", {
+    day: "numeric", month: "long", year: "numeric", timeZone: "UTC",
+  }) !== label || date.getTime() > Date.parse(fetchedAt)) return null;
+  return date.toISOString().slice(0, 10);
+}
+
+function ecbRow(row) {
+  return Array.isArray(row) && row.length === 4 && ecbCurrencies.includes(row[0]) &&
+    typeof row[1] === "string" && row[1].trim() && typeof row[2] === "string" &&
+    /^(?:0|[1-9]\d{0,7})(?:\.\d{1,10})?$/.test(row[2]) && Number(row[2]) > 0 && row[3] === "";
+}
+
+function referenceRates(table) {
+  if (table.headerRows !== 1 || table.rows.length !== ecbCurrencies.length + 1 ||
+      JSON.stringify(table.rows[0]) !== JSON.stringify(ecbHeaders)) return null;
+  const rows = table.rows.slice(1);
+  if (!rows.every(ecbRow) || new Set(rows.map(r => r[0])).size !== ecbCurrencies.length) return null;
+  return Object.fromEntries(rows.map(row => [row[0], row[2]]));
+}
+
+// The publication date is outside the table. Read it from signed Markdown,
+// never from unbound response metadata or from the local calendar.
+export function readEcb(receipt, { trustedKey } = {}) {
+  const { proof, text } = verifiedPage(receipt, ecbUrl, false, trustedKey);
+  const { body, previewTableSha256 } = receipt;
+  const dates = [...text.matchAll(/^### (\d{1,2} [A-Z][a-z]+ \d{4})\n\nAll currencies quoted against the euro \(base currency\)\n\nCurrency Spot Chart$/gm)];
+  const asOf = dates.length === 1 && referenceDate(dates[0][1], proof.fetchedAt);
+  const rates = body.tables.length === 1 && verifyTables(body, previewTableSha256 ?? proof.tableSha256) &&
+    referenceRates(body.tables[0]);
+  if (!asOf || !rates || body.finalUrl !== ecbUrl || proof.status !== 200) {
+    throw Error("Unexpected ECB page, date or reference table. Do not repurchase.");
+  }
+  return { ...ecbScope, asOf, rates,
+    fetchedAt: proof.fetchedAt, tableSha256: proof.tableSha256, observationSha256: proof.observationSha256 };
+}
+
+export async function checkEcb({
+  receipt, trustedKey, baseUrl = "https://fetchdelta.com", fetchImpl = fetch, maxUsdc = prices.resolve,
+  network = "eip155:8453", now = Date.now(),
+} = {}) {
+  if (validateBaseUrl(baseUrl).origin !== "https://fetchdelta.com" || network !== "eip155:8453") {
+    throw Error("ECB checks require the FetchDelta Base mainnet offer.");
+  }
+  const prior = receipt === undefined ? null : readEcb(receipt, { trustedKey });
+  const page = await previewPage(baseUrl, ecbUrl, fetchImpl);
+  const table = page?.tablePreview, published = page?.ecbReference;
+  const asOf = Array.isArray(page?.headings) && page.headings[0] === "Euro foreign exchange reference rates" &&
+    page.headings.filter(label => referenceDate(label, page.fetchedAt)).length === 1 &&
+    referenceDate(page.headings[1], page.fetchedAt);
+  const observed = Date.parse(page?.fetchedAt);
+  const rates = published?.base === "EUR" && published.asOf === asOf &&
+    verifyTables({ tables: [published.table], tablesTruncated: table?.truncated, tableSha256: table?.tableSha256 },
+      table?.tableSha256) && referenceRates(published.table);
+  if (!asOf || !Number.isFinite(observed) || !Number.isFinite(now) || Math.abs(now - observed) > 300000 ||
+      observed - Date.parse(asOf) > 7 * 86400000 || page.url !== ecbUrl || page.finalUrl !== ecbUrl || page.status !== 200 ||
+      !isHash(page.markdownSha256) || !Number.isSafeInteger(page.fullMarkdownChars) || page.fullMarkdownChars < 1 ||
+      !rates || table.count !== 1 || table.rows !== ecbCurrencies.length + 1 ||
+      (prior && (asOf < prior.asOf || observed <= Date.parse(prior.fetchedAt)))) {
+    throw Error("Invalid, incomplete or stale ECB preview. No payment attempted.");
+  }
+  const state = !prior ? "initial" : asOf === prior.asOf && table.tableSha256 === prior.tableSha256 ? "unchanged" : "changed";
+  const result = { ...ecbScope, paid: false, state, asOf, rates, fetchedAt: page.fetchedAt,
+    tableSha256: table.tableSha256, ...(prior && { previousAsOf: prior.asOf }) };
+  if (state === "unchanged") return { ...result, quote: null };
+  const resolveArgs = [ecbUrl, "--table-sha256", table.tableSha256, "--markdown-sha256", page.markdownSha256];
+  const endpoint = buildEndpoint(baseUrl, "resolve", resolveArgs);
+  const check = quoteChecker(endpoint, maxUsdc, network);
+  const quote = { ...check(await inspectPayment(endpoint, fetchImpl)), method: "GET", url: endpoint.href };
+  return { ...result, resolveArgs, quote };
+}
+
 function sourceMatches(page, expected, url) {
   return isHash(expected) && typeof url === "string" && page?.url === url && page.sourceSha256 === expected &&
     Number.isSafeInteger(page.sourceBytes) && page.sourceBytes > 0 &&
@@ -2131,7 +2214,7 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
     throw new Error("Payment resource does not match the requested API operation.");
   }
   if (expected.pathname === "/api/diff" || expected.searchParams.has("productSha256") || expected.searchParams.has("evidence") ||
-      expected.searchParams.has("markdownSha256")) {
+      expected.searchParams.has("markdownSha256") || expected.searchParams.has("tableSha256")) {
     const schema = mcp ? input?.inputSchema :
       paymentRequired.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams;
     if (expected.searchParams.has("evidence") && schema?.properties?.evidence?.type !== "string") {
@@ -2140,7 +2223,7 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
     if (expected.searchParams.has("productSha256") && schema?.properties?.productSha256?.type !== "string") {
       throw new Error("Quote does not advertise product offer checks. No payment attempted.");
     }
-    for (const key of ["sinceSha256", "markdownSha256"]) {
+    for (const key of ["sinceSha256", "markdownSha256", "tableSha256"]) {
       if (expected.searchParams.has(key) && schema?.properties?.[key]?.type !== "string") {
         throw new Error("Quote does not advertise the required change checks. No payment attempted.");
       }
@@ -2822,6 +2905,8 @@ export async function main(argv = process.argv.slice(2)) {
   preview <url> [--include-source]
   check page <url> [--receipt <previous-resolve-file>] (unpaid, quote only for initial or changed Markdown)
   check prices <url> [url...] [--receipt <previous-pricing-file>] (unpaid, compares price evidence)
+  check ecb [--receipt <previous-resolve-file>] (unpaid, latest euro reference rate table)
+  read ecb --receipt <resolve-file> (offline, published units per EUR, not transaction rates)
   check product <url> [--variant <id>] [--sku <sku>] [--currency <code>] (require ID or SKU, unpaid)
   audit product <url> <same selection> --receipt <file> --request-sha256 <approved quote digest> (offline)
   check lei <LEI> (free public record, byte comparison and unpaid resolve quote)
@@ -2884,6 +2969,17 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if ((mode === "check" || mode === "read") && action === "ecb") {
+      if ((args.length || mode === "read") && (args.length !== 2 || args[0] !== "--receipt" ||
+          !args[1] || args[1].startsWith("--"))) {
+        throw Error("Use check ecb [--receipt <file>] or read ecb --receipt <file>.");
+      }
+      const receipt = args.length ? await pageReceiptFile(args[1]) : undefined;
+      const result = mode === "read" ? readEcb(receipt) : await checkEcb({ receipt, baseUrl,
+        maxUsdc: process.env.MAX_PAYMENT_USDC || prices.resolve, network: process.env.PAYMENT_NETWORK || "eip155:8453" });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
     if (mode === "check" && action === "prices") {
       const index = args.indexOf("--receipt");
       if (index >= 0 && (!index || index !== args.length - 2 || !args.at(-1) || args.at(-1).startsWith("--"))) {
