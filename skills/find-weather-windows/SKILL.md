@@ -24,6 +24,7 @@ For a fixed event, send eventStart (ISO minute with Z or offset, URL-encode + as
 4. All timestamps are UTC. Convert windows to the requested time zone, preserving offsets and dates. Temperature, estimated humidity, pressure and sustained wind refer to the end of each hour; precipitation probability and gust refer to the preceding hour. Use minTempAt and maxTempAt for the earliest forecast extrema. A partial day is not an all-day high or low. Do not interpret maxHourlyPrecipPct as a daily probability or null as zero.
 5. Report matching windows, constraints, station distance, forecast issue time and provenance (DWD MOSMIX and GeoNames, CC BY 4.0). No windows is a valid result. Do not loosen a threshold without authorization. Use official alerts for safety decisions.
 6. For measured temperature add requireObservation=1. Check observation.station, observedAt and fields in the free preview. The paid observation.measurements are raw, from a station within 30 km (station queries: ID match within 5 km), under 90 minutes old. Not for safety or property decisions. Do not substitute currentHour. Retain Meteostat and provider attribution.
+7. Client 0.45+: prepare weather returns the selected place, station and date range in weather. Check before authorization. With a saved receipt use fetchdelta read weather --receipt FILE --request-sha256 APPROVED_DIGEST --hours 6 offline. Other selectors: --days 2, --date YYYY-MM-DD, --windows, --event or --observation. These are historical extracts, not new readings.
 
 ## Payment boundary
 

@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.44.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.45.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.44.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.45.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.44.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.45.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.44.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.45.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -887,6 +887,38 @@ fetchdelta unpack gpu.json history.json
 ```
 
 The last command runs offline. Both commands involving files create new owner-only files and refuse overwrites. The receipt contains `body.archive.data` (base64 gzip). The client verifies `archive.sha256` over compressed bytes and `body.edition` over the decoded JSON. JavaScript HTTP buyers can use `receiptPath` and call `decodeGpuArchive(receipt.body)` to obtain the JSON bytes.
+
+## Read a saved forecast
+
+Both `fetchdelta prepare weather` and `fetchdelta-mcp prepare weather` return
+a `weather` summary from the same free preview that pinned the quote. Check
+`place` (null for station or coordinate queries), `station`, distance,
+`dailyTimezone`, dates, limits, optional event or observation metadata
+and `settleBefore` before authorizing. The preview is not a delivery proof.
+Keep the approved `requestSha256` separately. Don't buy if the preview suffices.
+
+On an authorized HTTP or MCP weather purchase, append
+`--request-sha256 "$APPROVED_SHA" --receipt forecast.json --summary-only`
+to keep the full response in a new private file. With recovery enabled,
+`--recoverable` must be last. The short output excludes the forecast rows,
+payment and transaction. Use the same offline reader for either transport:
+
+```sh
+fetchdelta read weather --receipt forecast.json --request-sha256 "$APPROVED_SHA" --hours 6
+fetchdelta read weather --receipt forecast.json --request-sha256 "$APPROVED_SHA" --days 2 --offset 1
+fetchdelta read weather --receipt forecast.json --request-sha256 "$APPROVED_SHA" --windows
+```
+
+In JavaScript use `readWeather(receipt, { expectedRequestSha256, hours: 6 })`.
+Use one selector: hours (1-48) or days (1-7) with optional zero-based
+offset, `--date YYYY-MM-DD` (local date; `partial: true` only for the
+remaining hours on the original day), or `--windows`, `--event` or
+`--observation` (JS: `section: "observation"`, etc.). Missing sections and
+out-of-range selections fail without a network request. Offsets start at
+the first **full** hour or day of that receipt, not at the current time.
+The reader checks the seller signature, approved request and report edition;
+it does not refresh data, verify chain finality or turn a forecast into a
+measurement. Keep the original receipt unchanged and retain attribution.
 
 ## Weather Windows
 

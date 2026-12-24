@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.44.0";
+export const CLIENT_VERSION = "0.45.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -1794,6 +1794,16 @@ function forecastLimitsMatch(data, endpoint) {
     e.coveredFrom === new Date(from).toISOString() && e.coveredUntil === new Date(until).toISOString();
 }
 
+function forecastSpanMatches(data) {
+  const start = Date.parse(data?.forecastStart);
+  const date = Date.parse(data?.firstDate + "T00:00:00Z");
+  return Number.isFinite(start) && start % 3600000 === 0 && data.currentHour?.end === data.forecastStart &&
+    Date.parse(data.forecastEnd) === start + 48 * 3600000 &&
+    Number.isFinite(date) && new Date(date).toISOString().slice(0, 10) === data.firstDate &&
+    new Date(date + 6 * 86400000).toISOString().slice(0, 10) === data.lastDate &&
+    Number.isInteger(data.remainingHoursToday) && data.remainingHoursToday >= 0 && data.remainingHoursToday <= 25;
+}
+
 export function checkWeatherPreview(preview, endpoint) {
   if (preview?.place?.kind === "station" && preview.place.matches > 1) {
     throw new Error("Multiple station matches. Preview the intended DWD station ID from place.choices before payment.");
@@ -1807,7 +1817,8 @@ export function checkWeatherPreview(preview, endpoint) {
   }
   if (!preview?.station?.id || !Number.isFinite(preview.station.distanceKm) || preview.station.distanceKm > 50 ||
       !Number.isFinite(preview.currentHour?.tempC) || preview.offer?.hours !== 48 || preview.offer?.days !== 7 ||
-      !Number.isSafeInteger(preview.windowCount) || preview.windowCount < 0 || !isHash(preview.edition)) {
+      !Number.isSafeInteger(preview.windowCount) || preview.windowCount < 0 || !isHash(preview.edition) ||
+      !forecastSpanMatches(preview) || Date.parse(preview.todayDate + "T00:00:00Z") !== Date.parse(preview.firstDate) - 86400000) {
     throw new Error("No usable 48-hour weather forecast.");
   }
   if (!endpoint) return;
@@ -1822,6 +1833,12 @@ export function checkWeatherPreview(preview, endpoint) {
   expected.searchParams.sort();
   if (offered.href !== expected.href || preview.offer.usdc !== prices.weather) throw new Error("Forecast offer does not match the request.");
   endpoint.searchParams.set("edition", preview.edition);
+  const { station, place, issuedAt, settleBefore, edition, forecastStart, forecastEnd, dailyTimezone,
+    todayDate, remainingHoursToday, firstDate, lastDate, limits, windowCount, event, observation, offer } = preview;
+  return { station, place, issuedAt, settleBefore, edition, forecastStart, forecastEnd, hours: offer.hours,
+    dailyTimezone, todayDate, remainingHoursToday, firstDate, lastDate, days: offer.days, limits, windowCount,
+    ...(event && { event }), ...(observation && { observation: { station: observation.station,
+      provider: observation.provider, observedAt: observation.observedAt, fields: observation.fields } }) };
 }
 
 export function verifyWeather(body, expected) {
@@ -1859,6 +1876,70 @@ export function verifyWeather(body, expected) {
   }
   return Array.isArray(data.windows) && data.windowCount === data.windows.length &&
     data.hourly?.length === 48 && data.daily?.length === 7 && sha256(JSON.stringify(data)) === edition;
+}
+
+const weatherReadUsage = "Use read weather --receipt <file> --request-sha256 <approved digest> " +
+  "(--hours N [--offset N] | --days N [--offset N] | --date YYYY-MM-DD | --windows | --event | --observation).";
+
+// The signed receipt is historical evidence. Never advance offsets with the
+// wall clock or turn a missing date/measurement into a new purchase.
+export function readWeather(receipt, { expectedRequestSha256, trustedKey, hours, days, date, offset, section } = {}) {
+  if (!isHash(expectedRequestSha256) || [hours, days, date, section].filter(v => v !== undefined).length !== 1 ||
+      (offset !== undefined && hours === undefined && days === undefined) ||
+      (section !== undefined && !["windows", "event", "observation"].includes(section))) throw Error(weatherReadUsage);
+  const proof = auditDelivery(receipt, { trustedKey, expectedRequestSha256 });
+  const { body } = receipt;
+  if (proof.path !== PRODUCTS.weather.path || !verifyWeather(body, proof.edition) || !forecastSpanMatches(body)) {
+    throw Error("Expected a complete signed weather delivery matching the approved request.");
+  }
+  const { station, place, issuedAt, edition, dailyTimezone, limits, timing, provenance, dailyBasis } = body;
+  const base = { savedForecast: true, freshnessChecked: false, requestSha256: proof.requestSha256,
+    edition, issuedAt, station, place, dailyTimezone, limits, timing, provenance };
+  if (section) {
+    if (body[section] == null) throw Error("The saved forecast does not include that section.");
+    if (section === "observation") {
+      return { savedObservation: true, freshnessChecked: false, requestSha256: proof.requestSha256,
+        edition, place, observation: body.observation };
+    }
+    return { ...base, [section]: body[section] };
+  }
+  if (date !== undefined) {
+    const partial = body.remainingToday?.date === date;
+    const day = partial ? body.remainingToday : body.daily.find(row => row.date === date);
+    if (!day) throw Error("Date outside saved coverage. Use the forecast's local date (YYYY-MM-DD).");
+    return { ...base, dailyBasis, partial, day };
+  }
+  const hourly = hours !== undefined;
+  const rows = hourly ? body.hourly : body.daily;
+  const count = hourly ? hours : days;
+  const start = offset === undefined ? 0 : offset;
+  if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(count) || count < 1 ||
+      start + count > rows.length) throw Error("Requested range exceeds 48 full hours or seven full days, or is invalid.");
+  const selected = rows.slice(start, start + count);
+  if (!hourly) return { ...base, dailyBasis, offset: start, daily: selected };
+  return { ...base, offset: start, start: start ? rows[start - 1].end : body.forecastStart,
+    end: selected.at(-1).end, hourly: selected };
+}
+
+async function readWeatherFile(args) {
+  const [fileFlag, file, hashFlag, expectedRequestSha256, flag, value, offsetFlag, offset] = args;
+  if (fileFlag !== "--receipt" || !file || hashFlag !== "--request-sha256" || !isHash(expectedRequestSha256)) {
+    throw Error(weatherReadUsage);
+  }
+  let choice;
+  if (args.length === 5 && ["--windows", "--event", "--observation"].includes(flag)) {
+    choice = { section: flag.slice(2) };
+  } else if (args.length === 6 && flag === "--date" && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    choice = { date: value };
+  } else if (["--hours", "--days"].includes(flag) && /^[1-9]\d?$/.test(value) &&
+      (args.length === 6 || (args.length === 8 && offsetFlag === "--offset" && /^(0|[1-9]\d?)$/.test(offset)))) {
+    choice = { [flag.slice(2)]: Number(value), offset: Number(offset ?? 0) };
+  } else throw Error(weatherReadUsage);
+  const bytes = await readBoundedFile(file, 1024 * 1024, "Expected one private weather receipt up to 1 MiB.");
+  let receipt;
+  try { receipt = JSON.parse(bytes.toString("utf8")); }
+  catch { throw Error("Invalid weather receipt JSON. Keep the original file. Do not repurchase."); }
+  return readWeather(receipt, { expectedRequestSha256, ...choice });
 }
 
 export function checkMarketPreview(endpoint, preview) {
@@ -2130,8 +2211,8 @@ export function purchaseArgs(mode, args, action) {
   if (summary) args = args.slice(0, -1);
   const index = args.findIndex(v => v === "--receipt" || v === "--request-sha256");
   if (args.includes("--summary-only") || (summary &&
-      (mode !== "pay" || action !== "resolve" || index < 0 || !args.includes("--receipt")))) {
-    throw new Error("Use --summary-only once, last on pay resolve with --receipt <file>.");
+      (mode !== "pay" || !["resolve", "weather"].includes(action) || index < 0 || !args.includes("--receipt")))) {
+    throw new Error("Use --summary-only once after --receipt <file> on pay resolve or pay weather.");
   }
   if (index < 0) return { urls: args };
   const options = { urls: args.slice(0, index) };
@@ -2145,6 +2226,9 @@ export function purchaseArgs(mode, args, action) {
       throw new Error("Only pay accepts --request-sha256 <64 lowercase hex> and --receipt <file>, once each at the end.");
     }
   }
+  if (summary && action === "weather" && !options.expectedRequestSha256) {
+    throw Error("Weather --summary-only requires --request-sha256 <approved digest from prepare>.");
+  }
   if (summary) options.summary = true;
   return options;
 }
@@ -2152,6 +2236,14 @@ export function purchaseArgs(mode, args, action) {
 export function pageReceiptSummary(receipt, receiptPath) {
   return { receiptFile: receiptPath, status: receipt.status, transaction: receipt.payment.transaction,
     markdownSha256: receipt.body.markdownSha256, totalChars: receipt.body.markdown?.length };
+}
+
+export function purchaseSummary(action, receipt, receiptPath) {
+  if (action === "resolve") return pageReceiptSummary(receipt, receiptPath);
+  if (action !== "weather") throw Error("Unsupported receipt summary.");
+  const { edition, issuedAt, forecastStart, forecastEnd, dailyTimezone, firstDate, lastDate } = receipt.body;
+  return { receiptFile: receiptPath, status: receipt.status, edition, issuedAt, forecastStart, forecastEnd,
+    dailyTimezone, firstDate, lastDate };
 }
 
 // A signed request can settle even when the response never reaches us. Sync
@@ -2406,13 +2498,17 @@ async function pinPurchase(endpoint, fetchImpl) {
   if (endpoint.pathname === "/api/pricing-snapshot") {
     await pinPriceEvidence(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
   }
-  const expectedComparison = endpoint.pathname.startsWith("/api/gpu-")
-    ? checkGpuPreview(endpoint, await previewGpu(endpoint, fetchImpl)) : undefined;
-  if (endpoint.pathname === "/api/weather") checkWeatherPreview(await previewWeather(endpoint, fetchImpl), endpoint);
-  if (["/api/x402-scout", "/api/x402-market"].includes(endpoint.pathname)) {
-    return checkMarketPreview(endpoint, await previewMarket(endpoint.origin, fetchImpl, endpoint.searchParams.get("service")));
+  if (endpoint.pathname.startsWith("/api/gpu-")) {
+    return { expectedComparison: checkGpuPreview(endpoint, await previewGpu(endpoint, fetchImpl)) };
   }
-  return expectedComparison;
+  if (endpoint.pathname === "/api/weather") {
+    return { weather: checkWeatherPreview(await previewWeather(endpoint, fetchImpl), endpoint) };
+  }
+  if (["/api/x402-scout", "/api/x402-market"].includes(endpoint.pathname)) {
+    const preview = await previewMarket(endpoint.origin, fetchImpl, endpoint.searchParams.get("service"));
+    return { expectedComparison: checkMarketPreview(endpoint, preview) };
+  }
+  return {};
 }
 
 // Check the budget before previewing. The preview then pins the same
@@ -2448,10 +2544,11 @@ export async function preparePurchase(baseUrl, action, args = [], {
   const endpoint = buildEndpoint(baseUrl, action, body ? [] : args);
   const check = quoteChecker(endpoint, maxUsdc, network);
   const qaPin = body && pinQa(body, await previewQa(baseUrl, body, fetchImpl));
-  const comparisonSha256 = !body && await pinPurchase(endpoint, fetchImpl);
+  const { expectedComparison, weather } = body ? {} : await pinPurchase(endpoint, fetchImpl);
   const quote = await inspectPayment(endpoint, fetchImpl, body);
   return {
-    ...check(quote, qaPin, comparisonSha256), method: body ? "POST" : "GET", url: endpoint.href,
+    ...check(quote, qaPin, expectedComparison), method: body ? "POST" : "GET", url: endpoint.href,
+    ...(weather && { weather }),
     ...(body ? { body, contentType: "application/json" } : {}),
   };
 }
@@ -2493,7 +2590,7 @@ export async function payForRequest(endpoint, {
   if (qa && (endpoint.search || endpoint.hash) || !qa && input !== undefined) throw new Error("Unexpected payment parameters.");
   const requestBody = qa ? qaRequest(input) : undefined;
   const qaPin = qa && pinQa(requestBody, await previewQa(endpoint.origin, requestBody, fetchImpl));
-  const expectedComparison = !qa && await pinPurchase(endpoint, fetchImpl);
+  const { expectedComparison } = qa ? {} : await pinPurchase(endpoint, fetchImpl);
   checkRequestPin(endpoint, qaPin, expectedRequestSha256);
   const recovery = recoverable ? newRecovery(endpoint, expectedComparison) : undefined;
   const file = await reserveReceipt(receiptPath, recovery);
@@ -2632,7 +2729,9 @@ export async function main(argv = process.argv.slice(2)) {
   audit product-watch --receipt <private-watch-receipt> (offline, initial offers only)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
   read page --receipt <file> --url <requested-url> [--start N] [--chars N] [--find <literal>] [--sample] (offline)
+  ${weatherReadUsage.slice(4)} (offline)
   pay resolve: append --summary-only after --receipt <file> to omit page content from stdout.
+  pay weather: append --request-sha256 <approved digest> --receipt <file> --summary-only [--recoverable].
   audit page --receipt <file> --url <requested-url> [--source <original-bytes> | --extract-source <new-file>] [--sample] (offline)
     observationSha256 covers the compact signed JWS, with no trailing newline. No timestamp request is sent.
   inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash> | --product-sha256 <hash>] [--receipt <file>]
@@ -2660,6 +2759,10 @@ Watch purchases require --receipt. The private token is stored with mode 0600.
 Paid calls need: npm install --ignore-scripts @x402/fetch@2.34.0 @x402/evm@2.34.0 viem@2.58.14
 Environment: API_BASE_URL (default https://fetchdelta.com), EVM_PRIVATE_KEY,
 MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).`);
+      return;
+    }
+    if (mode === "read" && action === "weather") {
+      console.log(JSON.stringify(await readWeatherFile(args)));
       return;
     }
     if (mode === "read" && action === "page") {
@@ -2945,7 +3048,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       network: process.env.PAYMENT_NETWORK || "eip155:8453",
     });
     if (summary) {
-      console.log(JSON.stringify(pageReceiptSummary(receipt, receiptPath), null, 2));
+      console.log(JSON.stringify(purchaseSummary(action, receipt, receiptPath), null, 2));
       return;
     }
     const { access, sourceBase64, ...body } = receipt.body;
