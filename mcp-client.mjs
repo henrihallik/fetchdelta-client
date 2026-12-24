@@ -3,7 +3,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import {
   buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview, checkWatchPoll,
-  CLIENT_VERSION, checkRequestPin, checkSellerHost, createBuyer, finishPurchase, marketPreviewArgs, pinPriceEvidence,
+  CLIENT_VERSION, checkRequestPin, checkSellerHost, createBuyer, finishPurchase, marketPreviewArgs, marketPreviewWait, pinPriceEvidence,
   checkRecoveryOptions, newRecovery, purchaseSummary,
   pagePreviewArgs, pinDiff, pinQa, prices, purchaseArgs, qaRequest, quoteChecker, readQaRecord, reserveReceipt, unpackGpu,
 } from "./agent-client.mjs";
@@ -68,6 +68,10 @@ export async function inspectMcp(client, baseUrl, action, urls) {
 async function quoteMcp(client, params) {
   const recovering = params._meta?.[recoveryMeta] === "v1";
   const result = await client.callTool(params);
+  if (result.isError && params.name.startsWith("x402_")) {
+    const wait = marketPreviewWait(result.structuredContent);
+    if (wait) throw wait;
+  }
   if (recovering && result._meta?.[recoveryMeta] !== "v1") {
     throw Error("No recoverable offer. No payment attempted.");
   }
@@ -89,7 +93,7 @@ async function pinMcp(client, baseUrl, action, urls, expected) {
   if (action.startsWith("x402-")) {
     const service = expected.searchParams.get("service");
     const preview = await client.callTool({ name: "preview_market", arguments: service ? { service } : {} });
-    if (preview.isError) throw new Error("Market preview unavailable.");
+    if (preview.isError) throw marketPreviewWait(preview.structuredContent) || new Error("Market preview unavailable.");
     expectedComparison = checkMarketPreview(expected, preview.structuredContent);
     urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
   }
@@ -273,6 +277,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     } else if (mode === "preview" && action === "market") {
       const { payTo, ...input } = marketPreviewArgs(args);
       result = await client.callTool({ name: "preview_market", arguments: input });
+      if (result.isError) throw marketPreviewWait(result.structuredContent) || new Error("Market preview unavailable.");
       if (input.host) checkSellerHost(result.structuredContent, input.host, payTo, baseUrl);
     } else if (mode === "preview") {
       result = await client.callTool({ name: "preview_page", arguments: pagePreviewArgs(action, args) });

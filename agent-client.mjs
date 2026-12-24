@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.48.0";
+export const CLIENT_VERSION = "0.48.1";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -171,11 +171,27 @@ function decodeHeader(value) {
   return value ? JSON.parse(Buffer.from(value, "base64url").toString("utf8")) : null;
 }
 
-async function readJsonResponse(response) {
+// A retry hint is for the public preview only, never for a payment attempt.
+export function marketPreviewWait(body) {
+  const { preview, retryAfterSeconds } = body ?? {};
+  if (preview !== "/api/x402-market/preview" || !Number.isInteger(retryAfterSeconds) ||
+      retryAfterSeconds < 1 || retryAfterSeconds > 86400) return null;
+  return Object.assign(new Error("Retry only the free market preview after " + retryAfterSeconds +
+    " seconds. No payment attempted."), { preview, retryAfterSeconds });
+}
+
+async function readJsonResponse(response, { unpaidMarket = false } = {}) {
   const text = await response.text();
   let body;
   try { body = text ? JSON.parse(text) : {}; } catch { throw new Error(`Expected JSON; received HTTP ${response.status}.`); }
-  if (!response.ok) throw new Error(`HTTP ${response.status}: ${body.error || body.message || "Request failed"}`);
+  if (!response.ok) {
+    const wait = unpaidMarket && [429, 503].includes(response.status) && marketPreviewWait(body);
+    if (wait) {
+      wait.message = "HTTP " + response.status + ": " + wait.message;
+      throw wait;
+    }
+    throw new Error(`HTTP ${response.status}: ${body.error || body.message || "Request failed"}`);
+  }
   return body;
 }
 
@@ -304,7 +320,7 @@ export async function previewMarket(baseUrl, fetchImpl = fetch, service = null) 
   }
   const data = await readJsonResponse(await fetchImpl(url, {
     headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30000),
-  }));
+  }), { unpaidMarket: true });
   if (host !== undefined) checkSellerHost(data, host, service.payTo, baseUrl);
   return data;
 }
@@ -2184,7 +2200,8 @@ export async function inspectPayment(endpoint, fetchImpl = fetch, input) {
     await response.body?.cancel();
     return { status: 402, paymentRequired: decodeHeader(requirement) };
   }
-  return { status: response.status, body: await readJsonResponse(response) };
+  const unpaidMarket = [PRODUCTS["x402-market"].path, PRODUCTS["x402-scout"].path].includes(endpoint.pathname);
+  return { status: response.status, body: await readJsonResponse(response, { unpaidMarket }) };
 }
 
 export function paymentPolicy(maxUsdc, network = "eip155:8453") {

@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.48.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.48.1
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.48.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.48.1) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.48.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.48.1
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.48.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.48.1
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1156,6 +1156,8 @@ Compare `offersSha256`, not `selectedIndex` (the zero-based position in this res
 The check supports one exact Base mainnet USDC offer with a matching HTTPS resource host. Only the expected hostname is sent to FetchDelta's free preview; no request goes to the seller named by the quote. Missing coverage, ambiguity, a stale result or a payout mismatch stops the check. On a match, `quotedMicrousdc` is the seller's quoted amount, not the price of the optional FetchDelta report. The output omits the original path, query and address. The check neither authorizes nor executes any purchase. Independently validate the path, inputs, current price, wallet policy and recipient before any payment.
 
 Start with the exact lowercase HTTPS **API hostname**, not a website alias, URL, wallet or secret. The free [host lookup](https://fetchdelta.com/api/x402-market/preview?host=fetchdelta.com) matches one x402-list.com service and cross-checks its listing. Shared hosts are ambiguous. A service slug is an alternative if you already know it. These calls cannot pay:
+
+If a seller preview hits a directory or lookup limit, `retryAfterSeconds` (1 to 86400, also HTTP `Retry-After`) is a minimum wait, not a guarantee of availability. Only repeat the free preview. The JavaScript preview and preparation functions expose this as `error.retryAfterSeconds` and `error.preview` when known. There is no automatic retry. Stop on a missing or ambiguous match. Never replay a signed payment.
 
 ```sh
 npx --no-install fetchdelta preview market --host fetchdelta.com
