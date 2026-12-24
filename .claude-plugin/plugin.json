@@ -1,6 +1,6 @@
 {
   "name": "fetchdelta",
-  "version": "1.28.0",
+  "version": "1.29.0",
   "description": "Compare agent cards, GPU costs and price tables, find weather windows and research x402 demand. Free previews; purchases need separate USDC authorization.",
   "author": {
     "name": "FetchDelta",

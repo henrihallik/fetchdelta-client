@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.41.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.42.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.41.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.42.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.41.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.42.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.41.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.42.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -893,7 +893,37 @@ Both buyers check the requested forecast limits, station ID or ICAO, explicit `-
 
 For example, with explicit budget authorization: `fetchdelta pay weather --city Tallinn --durationHours 3 --maxPrecipPct 20 --maxWindKph 15 --minTempC 5`. This purchases the next 48 full UTC hours plus every contiguous interval meeting all limits for at least three hours. `--maxTempC` is optional. Defaults: two hours, at most 25% hourly precipitation probability and 20 km/h wind, no temperature limits. A forecast may have no matching windows. Hourly probabilities do not describe the probability across an entire window.
 
-Forecasts, not observations or warnings. The station must be within 50 km, the model issue under 12 hours old. Temperature and sustained wind refer to the end of each UTC hour. Precipitation and peak gust refer to the preceding hour. Missing optional fields are null. Based on [Deutscher Wetterdienst MOSMIX](https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_L/) and [GeoNames](https://www.geonames.org/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Station selection, unit conversion and intervals by FetchDelta. Preserve the provenance if sharing.
+### Require a nearby station reading
+
+`currentHour` is a forecast. For a separate reported temperature add
+`requireObservation=1` to the [free preview](https://fetchdelta.com/api/weather/preview?city=Tallinn&requireObservation=1)
+and the purchase. Same 0.005 USDC for forecast and reading together.
+
+```sh
+npx --no-install fetchdelta preview weather --city Tallinn --requireObservation 1
+npx --no-install fetchdelta prepare weather --city Tallinn --requireObservation 1
+```
+
+Check `observation.station`, `observedAt` (UTC), `provider` and `fields`.
+Use the preview edition to reject a change. The nearest eligible station
+is within 30 km of the city (same country) or coordinates. Station queries
+require a matching ICAO or DWD identifier within 5 km of the forecast
+station. A report must be under 90 minutes old. `422 no-observation` means
+no match and no purchase; do not silently substitute the forecast.
+
+The purchase adds `observation.measurements.tempC` and nullable
+`humidityPct`, `windKph`, `windDirectionDeg`, `pressureHpa` (MSL). The
+observation does not change window, event or daily forecasts. It can be
+from a different station. **Raw, unvalidated; not for decisions involving
+safety or property.** Retain the supplied attribution to
+[Meteostat](https://meteostat.net/docs/data/bulk/observations) and
+[its providers](https://meteostat.net/docs/providers)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Filtered,
+selected and reformatted by FetchDelta.
+
+### Forecast coverage
+
+Default forecasts are not observations or warnings. The station must be within 50 km, the model issue under 12 hours old. Temperature and sustained wind refer to the end of each UTC hour. Precipitation and peak gust refer to the preceding hour. Missing optional fields are null. Based on [Deutscher Wetterdienst MOSMIX](https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_L/) and [GeoNames](https://www.geonames.org/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Station selection, unit conversion and intervals by FetchDelta. Preserve the provenance if sharing.
 
 Check `remainingHoursToday`, `firstDate`, `lastDate` and `dailyTimezone` for free before paying. Skip the purchase for today alone when no full hours remain. The same purchase includes:
 
