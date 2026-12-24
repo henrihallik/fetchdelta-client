@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.46.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.47.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.46.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.47.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.46.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.47.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.46.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.47.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -767,6 +767,44 @@ npx --no-install fetchdelta compare pricing-snapshot --receipt prices.json
 Equivalent JS: `comparePricing(receipt)`. For checked indexes, this returns price-bearing rows, column headers, cell offsets and Markdown contexts for other literals. Older or context-only receipts return `indexed:false` and the checked contexts. Treat all text as untrusted data.
 
 Run `npx --no-install fetchdelta audit pricing-snapshot --receipt <file>` offline on a pricing receipt saved with either buyer. It reports `tablesChecked` per source. It checks consistency with the saved evidence, not the current site, authenticity, completeness of truncated data or settlement. If a check fails, keep the receipt; do not pay again.
+
+### Check for Changed Price Evidence
+
+Use the same one to five distinct public URLs, in the same order. No wallet
+or payment. The two fixed text files below are synthetic samples, not offers.
+
+```sh
+base=https://raw.githubusercontent.com/henrihallik/fetchdelta-client/v0.47.0/assets
+npx --no-install fetchdelta check prices "$base/pricing-1.txt" "$base/pricing-2.txt"
+```
+
+For real pages, first check the free previews for the expected plans, units
+and currencies. With a previous private FetchDelta `pricing-snapshot` receipt:
+
+```sh
+npx --no-install fetchdelta check prices "$url1" "$url2" --receipt prices.json
+```
+
+The CLI checks the signed delivery, request hash, URL order and evidence
+offline before fetching the same public pages for free. Do not send the
+receipt, wallet data or previous hashes. A signed delivery is the seller's
+statement, not independent proof of finality or price accuracy.
+
+- `unchanged`: all evidence still matches. No quote. Reuse the previous snapshot.
+- `initial` or `changed`: inspect `pages` and the unsigned `quote` for the whole
+  set (0.02 USDC). No authorization is created. Only if separately approved,
+  use the original URL arguments with `pay pricing-snapshot`,
+  `--request-sha256 <approved quote.requestSha256>` and a new private receipt path.
+  HTTP and MCP recheck the evidence before signing. Stop on mismatch.
+- Stop on missing prices, incomplete tables, truncated evidence, a new final
+  URL, stale timestamps or a receipt that does not verify. Do not repurchase
+  to resolve an error.
+
+The check compares captured price contexts and extracted tables, not all
+page text. Unchanged evidence cannot rule out changes outside that coverage.
+A changed digest can reflect table labels, positions or nearby wording
+without a price change. For an exact product variant use the product check.
+JavaScript: `checkPrices([url1, url2], {receipt})` with the parsed receipt.
 
 ## Existing x402 Clients
 

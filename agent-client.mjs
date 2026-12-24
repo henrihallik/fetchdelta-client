@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.46.0";
+export const CLIENT_VERSION = "0.47.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -1520,6 +1520,63 @@ export async function pinPriceEvidence(endpoint, preview) {
   endpoint.searchParams.set("evidence", hashes.join(","));
 }
 
+// Price contexts, tables and currency strings are evidence, not normalized
+// prices. Compare only like-for-like checksums in an authenticated source order.
+export async function checkPrices(urls, {
+  receipt, trustedKey, baseUrl = "https://fetchdelta.com", fetchImpl = fetch,
+  maxUsdc = prices["pricing-snapshot"], network = "eip155:8453",
+} = {}) {
+  if (validateBaseUrl(baseUrl).origin !== "https://fetchdelta.com" || network !== "eip155:8453") {
+    throw Error("Price checks require the FetchDelta Base mainnet offer.");
+  }
+  const endpoint = buildEndpoint(baseUrl, "pricing-snapshot", urls);
+  const targets = endpoint.searchParams.getAll("url");
+  if (new Set(targets).size !== targets.length) throw Error("Use distinct pricing URLs in the original order.");
+  let prior;
+  if (receipt !== undefined) {
+    const pins = receipt?.previewEvidence;
+    if (!Array.isArray(receipt?.previewUrls) || receipt.previewUrls.length !== targets.length ||
+        receipt.previewUrls.some((url, i) => url !== targets[i]) || !verifyPriceEvidence(receipt.body, pins, targets)) {
+      throw Error("Expected an intact pricing receipt for these URLs in order. Do not repurchase.");
+    }
+    const previous = new URL(endpoint);
+    previous.searchParams.set("evidence", pins.join(","));
+    const proof = auditDelivery(receipt, { trustedKey, expectedRequestSha256: requestSha256(previous) });
+    prior = receipt.body.sources;
+    if (proof.path !== endpoint.pathname || proof.status !== 200 || prior.some((row, i) =>
+        row.priceMentionsTruncated !== false || row.tablesTruncated !== false || row.tablePricesTruncated !== false ||
+        row.source.fetchedAt !== proof.asOf[i] || pins[i] !== (row.indexedSha256 ?? row.combinedSha256 ?? row.evidenceSha256))) {
+      throw Error("Incomplete or incomparable pricing baseline. Do not repurchase.");
+    }
+  }
+  const pages = [];
+  await pinPriceEvidence(endpoint, async url => {
+    const page = await previewPage(baseUrl, url, fetchImpl);
+    const old = prior?.[pages.length];
+    const { pricePreview: info, tablePreview: tables, finalUrl, fetchedAt } = page || {};
+    if (page?.status !== 200 || typeof finalUrl !== "string" || !/^https?:\/\//.test(finalUrl) ||
+        typeof fetchedAt !== "string" || !Number.isFinite(Date.parse(fetchedAt)) ||
+        (old && (old.source.finalUrl !== finalUrl || Date.parse(fetchedAt) <= Date.parse(old.source.fetchedAt))) ||
+        info?.truncated !== false || info.tableMentionsTruncated !== false || tables?.truncated !== false ||
+        !Number.isInteger(tables.count) || tables.count < 0 || tables.count > 24 ||
+        !Number.isInteger(info.tableMentions) || info.tableMentions < 0 || info.tableMentions > 512 ||
+        (tables.count === 0 && (info.combinedSha256 !== null || info.tableMentions !== 0)) ||
+        (info.tableMentions > 0 ? !isHash(info.indexedSha256) : info.indexedSha256 !== null)) {
+      throw Error("Incomplete, stale or redirected pricing preview. No payment attempted.");
+    }
+    const evidence = info.indexedSha256 ?? info.combinedSha256 ?? info.evidenceSha256;
+    pages.push({ url, fetchedAt, distinctMentions: info.distinctMentions, tableMentions: info.tableMentions,
+      evidence, state: !old ? "initial" : evidence === receipt.previewEvidence[pages.length] ? "unchanged" : "changed" });
+    return page;
+  });
+  const state = !prior ? "initial" : pages.some(p => p.state === "changed") ? "changed" : "unchanged";
+  const result = { paid: false, state, pages, scope: "Price contexts and extracted tables, not verified prices or all page text." };
+  if (state === "unchanged") return { ...result, quote: null };
+  const check = quoteChecker(endpoint, maxUsdc, network);
+  const quote = { ...check(await inspectPayment(endpoint, fetchImpl)), method: "GET", url: endpoint.href };
+  return { ...result, quote };
+}
+
 function verifyTablePrices(page) {
   const rows = page.tablePrices;
   if (!isHash(page.indexedSha256) || !Array.isArray(rows) || !rows.length || rows.length > 512 ||
@@ -2073,10 +2130,13 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
       (resource !== expected.href && resource !== new URL(expected.pathname, expected.origin).href)) {
     throw new Error("Payment resource does not match the requested API operation.");
   }
-  if (expected.pathname === "/api/diff" || expected.searchParams.has("productSha256") ||
+  if (expected.pathname === "/api/diff" || expected.searchParams.has("productSha256") || expected.searchParams.has("evidence") ||
       expected.searchParams.has("markdownSha256")) {
     const schema = mcp ? input?.inputSchema :
       paymentRequired.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams;
+    if (expected.searchParams.has("evidence") && schema?.properties?.evidence?.type !== "string") {
+      throw new Error("Quote does not advertise pricing evidence checks. No payment attempted.");
+    }
     if (expected.searchParams.has("productSha256") && schema?.properties?.productSha256?.type !== "string") {
       throw new Error("Quote does not advertise product offer checks. No payment attempted.");
     }
@@ -2761,6 +2821,7 @@ export async function main(argv = process.argv.slice(2)) {
   discover
   preview <url> [--include-source]
   check page <url> [--receipt <previous-resolve-file>] (unpaid, quote only for initial or changed Markdown)
+  check prices <url> [url...] [--receipt <previous-pricing-file>] (unpaid, compares price evidence)
   check product <url> [--variant <id>] [--sku <sku>] [--currency <code>] (require ID or SKU, unpaid)
   audit product <url> <same selection> --receipt <file> --request-sha256 <approved quote digest> (offline)
   check lei <LEI> (free public record, byte comparison and unpaid resolve quote)
@@ -2823,6 +2884,17 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (mode === "check" && action === "prices") {
+      const index = args.indexOf("--receipt");
+      if (index >= 0 && (!index || index !== args.length - 2 || !args.at(-1) || args.at(-1).startsWith("--"))) {
+        throw Error("Use check prices <url> [url...] [--receipt <previous-pricing-file>].");
+      }
+      const receipt = index < 0 ? undefined : await pageReceiptFile(args.at(-1));
+      console.log(JSON.stringify(await checkPrices(index < 0 ? args : args.slice(0, index), { receipt, baseUrl,
+        maxUsdc: process.env.MAX_PAYMENT_USDC || prices["pricing-snapshot"], network: process.env.PAYMENT_NETWORK || "eip155:8453",
+      }), null, 2));
+      return;
+    }
     if (mode === "check" && action === "page") {
       if (args.length !== 1 && !(args.length === 3 && args[1] === "--receipt" && args[2] && !args[2].startsWith("--"))) {
         throw Error("Use check page <url> [--receipt <previous-resolve-file>].");
