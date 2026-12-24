@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.50.0";
+export const CLIENT_VERSION = "0.51.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -76,7 +76,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
       const value = String(urls[i + 1]);
       const valid = key === "edition" ? /^[a-f0-9]{64}$/.test(value) :
         key === "model" ? action !== "gpu-history" && /^[a-z0-9][a-z0-9-]{0,47}$/i.test(value) : action === "gpu-prices" && (
-        (key === "market" && ["spot", "on_demand"].includes(value)) ||
+        (key === "market" && ["spot", "on_demand", "both"].includes(value)) ||
         (key === "placement" && ["any", "single_node"].includes(value)) ||
         (key === "area" && ["eu", "us"].includes(value)) ||
         (key === "requireDaily" && requiredCloses(value) !== null) ||
@@ -86,8 +86,11 @@ export function buildEndpoint(baseUrl, action, urls = []) {
       endpoint.searchParams.set(key, value);
     }
     const gpu = endpoint.searchParams;
+    if (gpu.get("market") === "both" && gpu.get("model")?.toLowerCase() === "any") {
+      throw new Error("Specify a GPU model to compare both billing markets.");
+    }
     if (gpu.has("requireDaily") && (gpu.get("model")?.toLowerCase() === "any" || gpu.has("area") ||
-        gpu.get("market") === "spot" || Number(gpu.get("gpus") ?? 1) !== 1)) {
+        (gpu.get("market") ?? "on_demand") !== "on_demand" || Number(gpu.get("gpus") ?? 1) !== 1)) {
       throw new Error("Daily closes require one on-demand GPU, a specific model and no area filter.");
     }
     return endpoint;
@@ -455,8 +458,16 @@ export async function previewGpu(endpoint, fetchImpl = fetch) {
   }));
 }
 
+function gpuSpelling(model) {
+  return model.replace(/^(nvidia-)?rtx(?=a?\d{4})/, "$1rtx-")
+    .replace(/^((?:nvidia-)?rtx-\d{4})(?=ti|super)/, "$1-")
+    .replace(/^((?:nvidia-)?rtx-\d{4}-ti)super$/, "$1-super")
+    .replace(/^([hb]\d00)(sxm|nvl|pcie)$/, "$1-$2");
+}
+
 function matchesGpuModel(requested, row) {
   if (typeof row?.model !== "string" || typeof requested !== "string") return false;
+  requested = gpuSpelling(requested);
   const family = row.model.replace(/^(a100|h100|h200|v100)-.*$/, "$1")
     .replace(/^(b200|b300)-sxm$/, "$1").replace(/^rtx-pro-6000-(server|workstation)$/, "rtx-pro-6000");
   const id = requested.replace(/^amd-(?=mi\d|rx-|radeon-)/, "")
@@ -532,10 +543,10 @@ function matchesGpuWorkload(endpoint, result, rows, preview = false) {
 function validGpuRows(q, rows) {
   return Number.isInteger(q.gpus) && q.gpus > 0 && q.gpus <= 1024 &&
     Number.isInteger(q.hours) && q.hours > 0 && q.hours <= 8760 &&
-    ["any", "single_node"].includes(q.placement) && ["on_demand", "spot"].includes(q.market) &&
+    ["any", "single_node"].includes(q.placement) && ["on_demand", "spot", "both"].includes(q.market) &&
     (q.area === undefined || Object.hasOwn(gpuLocations, q.area)) &&
     Array.isArray(rows) && rows.length > 0 &&
-    rows.every(row => matchesGpuModel(q.model, row) && row.market === q.market &&
+    rows.every(row => matchesGpuModel(q.model, row) && row.market === (q.market === "both" ? "on_demand" : q.market) &&
       (!q.area || (typeof row.region === "string" && row.region.length > 0 && gpuLocations[q.area].has(row.location))) &&
       Number.isFinite(row.vramGb) && row.vramGb > 0 && row.vramGb >= (q.minVram ?? 0) &&
       Number.isSafeInteger(row.unitGpus) && row.unitGpus > 0 && row.units === Math.ceil(q.gpus / row.unitGpus) &&
@@ -558,7 +569,52 @@ function validGpuCosts(result, rows) {
   });
 }
 
+function validMarketSample(result, query, side) {
+  const { providers, sample, secondProviderTotalUsd: second } = side;
+  if (!Number.isSafeInteger(providers) || providers < 0 || !Array.isArray(sample)) return false;
+  if (!providers) return sample.length === 0 && second === null;
+  return sample.length === 1 && validGpuRows(query, sample) && validGpuCosts(result, sample) &&
+    (providers === 1 ? second === null : Number.isFinite(second) && second >= sample[0].totalUsd);
+}
+
+function validSpotCoverage(result, preview) {
+  const { query, spot, matchedOfferCount, matchedProviderCount } = result;
+  if (query.market !== "both") return spot === undefined && result.matchedPairs === undefined;
+  if (query.requireDaily || query.model === "any" || result.dailyIndex !== null || !spot ||
+      !Number.isSafeInteger(spot.providers) ||
+      (Math.min(result.providers, spot.providers) < 2 && !(preview && result.comparisonAvailable === false)) ||
+      !Number.isSafeInteger(matchedOfferCount) || matchedOfferCount < 0 ||
+      !Number.isSafeInteger(matchedProviderCount) || matchedProviderCount < 0 ||
+      matchedProviderCount > Math.min(matchedOfferCount, result.providers, spot.providers) ||
+      Boolean(matchedProviderCount) !== Boolean(matchedOfferCount)) return false;
+  const spotQuery = { ...query, market: "spot" };
+  if (preview) return validMarketSample(result, query, result) && validMarketSample(result, spotQuery, spot);
+  if (!validProviderRanking({ ...spot, query: spotQuery, provenance: result.provenance }) ||
+      !Array.isArray(result.matchedPairs) || result.matchedPairs.length !== matchedOfferCount) return false;
+  const costs = rows => new Map(rows.map(row => [row.providerId, row.totalUsd]));
+  const demandCosts = costs(result.ranking), spotCosts = costs(spot.ranking);
+  const ids = new Set(), providers = new Set();
+  for (const pair of result.matchedPairs) {
+    const regular = pair?.onDemand, s = pair?.spot;
+    if (!regular || !s || !validGpuRows(query, [regular]) || !validGpuRows(spotQuery, [s]) ||
+        !validGpuCosts(result, [regular, s]) || !(regular.totalUsd >= demandCosts.get(regular.providerId)) ||
+        !(s.totalUsd >= spotCosts.get(s.providerId)) || ids.has(s.instance) ||
+        !s.region || !s.confirmedAt || !s.sourceUrl || typeof s.instance !== "string" ||
+        !/\|spot(?=\||$)/.test(s.instance) || regular.instance !== s.instance.replace(/\|spot(?=\||$)/, "|on_demand") ||
+        !["providerId", "provider", "model", "vramGb", "region", "location", "unit", "unitGpus", "confirmedAt",
+          "sourceUrl"].every(k => regular[k] === s[k]) ||
+        pair.onDemandMinusSpotUsd !== Number((regular.totalUsd - s.totalUsd).toFixed(6))) return false;
+    ids.add(s.instance);
+    providers.add(s.providerId);
+  }
+  return providers.size === matchedProviderCount;
+}
+
 function validGpuRanking(result) {
+  return validProviderRanking(result) && validSpotCoverage(result, false);
+}
+
+function validProviderRanking(result) {
   const { query, ranking, providers, singleNode, singleNodeProviders } = result;
   const ranked = rows => {
     if (!validGpuRows(query, rows) || !validGpuCosts(result, rows)) return false;
@@ -618,7 +674,7 @@ export function checkGpuPreview(endpoint, preview) {
     throw new Error("Fewer than two matching GPU providers.");
   }
   if (endpoint.pathname === "/api/gpu-prices" && (!matchesGpuWorkload(endpoint, preview, preview.sample, true) ||
-      preview.sample.length !== 1 || !validGpuCosts(preview, preview.sample))) {
+      preview.sample.length !== 1 || !validGpuCosts(preview, preview.sample) || !validSpotCoverage(preview, true))) {
     throw new Error("GPU preview does not match the requested workload.");
   }
   if (endpoint.pathname === "/api/gpu-prices" && !/^[a-f0-9]{64}$/.test(preview.comparisonSha256)) {
@@ -630,7 +686,7 @@ export function checkGpuPreview(endpoint, preview) {
   }
   if (endpoint.pathname === "/api/gpu-series") {
     const h = preview.history;
-    const model = (endpoint.searchParams.get("model") || "h100").toLowerCase();
+    const model = gpuSpelling((endpoint.searchParams.get("model") || "h100").toLowerCase());
     if (!/^[a-z0-9][a-z0-9-]{0,47}$/.test(h?.model || "") || ![h.model, h.family].includes(model) ||
         !/^[a-f0-9]{64}$/.test(h.seriesSha256) || !h.series?.some(s => s.weeksWith3Providers >= 2)) {
       throw new Error("No matching weekly GPU series with enough providers.");
@@ -1807,7 +1863,9 @@ export function comparePricing({ body, previewEvidence, previewUrls, deliveryErr
 export function verifyGpuComparison(body, expected) {
   if (!body || !/^[0-9a-f]{64}$/.test(expected) || expected !== body.comparisonSha256) return false;
   const { edition, query, ranking, singleNode, benchmark, dailyIndex, provenance } = body;
-  return expected === sha256(JSON.stringify([edition, query, ranking, singleNode, benchmark, dailyIndex, provenance?.offersFile?.sha256 ?? null]));
+  const committed = [edition, query, ranking, singleNode, benchmark, dailyIndex, provenance?.offersFile?.sha256 ?? null];
+  if (query?.market === "both") committed.push(body.spot, body.matchedPairs);
+  return expected === sha256(JSON.stringify(committed));
 }
 
 export function verifyGpuSeries(body, expected) {
@@ -1830,13 +1888,19 @@ export function verifyGpuOffers(body, bytes) {
   const { gpus, hours, market } = body.query ?? {};
   const rows = body.ranking ?? body.sample;
   const oneNode = body.singleNode?.ranking ?? [];
-  if (!Array.isArray(rows) || !rows.length || !Array.isArray(oneNode)) throw new Error("No GPU rows to check.");
-  if (!body.query || !(body.ranking ? validGpuRanking(body) : validGpuRows(body.query, rows) && validGpuCosts(body, rows))) {
+  const dualSample = market === "both" && !body.ranking;
+  if (!Array.isArray(rows) || !(rows.length || (dualSample && body.spot?.sample?.length)) ||
+      !Array.isArray(oneNode)) throw new Error("No GPU rows to check.");
+  if (!body.query || !(body.ranking ? validGpuRanking(body) :
+    (dualSample || (validGpuRows(body.query, rows) && validGpuCosts(body, rows))) && validSpotCoverage(body, true))) {
     throw new Error("GPU rows do not match the workload, costs or provider counts.");
   }
-  for (const row of [...rows, ...oneNode]) {
+  const spot = body.spot?.ranking ?? body.spot?.sample ?? [];
+  const spotNodes = body.spot?.singleNode?.ranking ?? [];
+  const pairs = body.matchedPairs ?? [];
+  for (const row of [...rows, ...oneNode, ...spot, ...spotNodes, ...pairs.flatMap(p => [p.onDemand, p.spot])]) {
     const p = offers.get(row.instance);
-    if (!p || p.currency !== "USD" || p.pricing !== market || row.market !== market ||
+    if (!p || p.currency !== "USD" || p.pricing !== row.market || (market !== "both" && row.market !== market) ||
         p.fresh !== true || p.in_stock !== true || p.reseller !== false || p.via !== null ||
         p.cloud_type !== "datacenter" || !p.price_per_hour || p.gpu_id.includes("-mig-") ||
         !Number.isSafeInteger(p.vram_gb) || p.vram_gb < 1 || !p.gpu_id.endsWith("-" + p.vram_gb + "gb")) {
@@ -1859,6 +1923,8 @@ export function verifyGpuOffers(body, bytes) {
   }
   return { edition: body.edition, pricesAsOf: body.pricesAsOf, sourceSha256: file.sha256,
     rowsChecked: rows.length, alternativeRowsChecked: oneNode.length,
+    ...(market === "both" && { spotRowsChecked: spot.length, spotAlternativeRowsChecked: spotNodes.length,
+      matchedPairsChecked: pairs.length }),
     scope: "Supplied United Compute offers and workload costs only; not ranking completeness, history, payment or availability." };
 }
 
@@ -3036,7 +3102,7 @@ export async function main(argv = process.argv.slice(2)) {
   audit delivery --receipt <file> [--request-sha256 <hash from prepare>] [--sample] (offline)
   audit seller --receipt <file> (offline)
   audit market --receipt <file> (offline, full report or category scout)
-  preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node] [--area eu|us]
+  preview gpu [--model h100] [--gpus 8] [--hours 24] [--market on_demand|spot|both] [--minVram 80] [--placement single_node] [--area eu|us]
   preview gpu --model h100 --requireDaily 1|YYYY-MM-DD|YYYY-MM-DD..YYYY-MM-DD
   audit gpu [same options, or --receipt <gpu-prices-receipt>] (read-only)
   audit pricing-snapshot --receipt <file> (offline)
