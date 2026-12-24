@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.54.0";
+export const CLIENT_VERSION = "0.55.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -217,7 +217,36 @@ async function readJsonResponse(response, { unpaidMarket = false } = {}) {
   return body;
 }
 
-export async function discoverServices(baseUrl = "https://fetchdelta.com", fetchImpl = fetch) {
+// Only advertise known free routes. Validate example inputs without executing
+// the request or forwarding headers supplied by either catalog.
+function discoveryPreview(base, name, method, example) {
+  const family = PRODUCTS[name].maxUrls ? "resolve" : name.startsWith("gpu-") ? "gpu-prices"
+    : name === "x402-scout" ? "x402-market" : name;
+  const preview = new URL(PRODUCTS[family].path + "/preview", base).href;
+  if (!example || example.method !== method || typeof example.url !== "string") return { preview };
+  try {
+    if (method === "POST") {
+      if (example.url !== preview || example.body?.edition !== undefined) return { preview };
+      return { preview, freeExample: { method, url: preview, headers: { "Content-Type": "application/json" },
+        body: qaRequest(example.body) } };
+    }
+    const query = new URL(example.url).searchParams;
+    const args = PRODUCTS[name].maxUrls ? [query.get("url")] : [...query].flatMap(([k, v]) => ["--" + k, v]);
+    const checked = buildEndpoint(base, name, args);
+    if (query.has("edition") || example.url !== preview + checked.search) return { preview };
+    return { preview, freeExample: { method, url: preview + checked.search } };
+  } catch {
+    return { preview };
+  }
+}
+
+const catalogPrice = /^(?:0|[1-9]\d{0,8})(?:\.\d{1,6})?$/;
+
+export async function discoverServices(baseUrl = "https://fetchdelta.com", fetchImpl = fetch, { maxUsdc } = {}) {
+  if (maxUsdc !== undefined && (typeof maxUsdc !== "string" || !catalogPrice.test(maxUsdc))) {
+    throw new Error("Use a nonnegative --max-usdc amount with up to six decimal places.");
+  }
+  const cap = maxUsdc === undefined ? null : paymentUnits(maxUsdc);
   const base = validateBaseUrl(baseUrl);
   const getJson = async (url) => readJsonResponse(await fetchImpl(url, {
     headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30000),
@@ -244,18 +273,22 @@ export async function discoverServices(baseUrl = "https://fetchdelta.com", fetch
     const entries = method === "POST" ? manifest.postProducts : manifest.products;
     const entry = entries.find((item) => item.name === name && item.url === endpoint && item.method === method);
     if (!entry) throw new Error(`The API manifest is missing the expected ${name} endpoint.`);
+    const usdc = typeof entry.price === "string" && entry.price.startsWith("$") ? entry.price.slice(1) : "";
+    if (!catalogPrice.test(usdc)) throw new Error("Invalid manifest price for " + name + ".");
+    if (cap !== null && paymentUnits(usdc) > cap) continue;
     const indexed = resources.find((item) => item.resource === endpoint && item.type === "http");
     const output = method === "POST" ? postProducts : products;
     output.push({
-      name, method, url: endpoint, price: entry.price,
-      ...(method === "POST" ? { preview: endpoint + "/preview", unit: "record" } : { maxUrls: product.maxUrls }),
+      name, method, url: endpoint, price: entry.price, usdc,
+      ...discoveryPreview(base, name, method, entry.freeExample),
+      ...(method === "POST" ? { unit: "record" } : { maxUrls: product.maxUrls }),
       listedInBazaar: indexed ? true : catalog.status === "available" ? false : null,
       catalogUpdatedAt: indexed?.lastUpdated || null,
     });
   }
   return {
-    api: base.origin, catalog, products, postProducts,
-    note: "Catalog presence is separate from availability. Inspect the endpoint for its current payment requirements; discovery cannot pay.",
+    api: base.origin, catalog, products, postProducts, ...(cap !== null && { maxUsdc }),
+    note: "Examples only, no payment or authorization headers. Listing and price filters do not guarantee availability or authorize spending. Check a live quote before paying.",
   };
 }
 
@@ -3308,7 +3341,7 @@ export async function main(argv = process.argv.slice(2)) {
     const [mode, action, ...args] = argv;
     if (!mode || mode === "--help" || mode === "-h") {
       console.log(`FetchDelta client ${CLIENT_VERSION} (Node.js 22+)
-  discover
+  discover [--max-usdc <amount>] (local price filter, no payment)
   preview <url> [--include-source]
   check page <url> [--receipt <previous-resolve-file>] (unpaid, quote only for initial or changed Markdown)
   check prices <url> [url...] [--receipt <previous-pricing-file>] (unpaid, compares price evidence)
@@ -3660,8 +3693,10 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     if (mode === "discover") {
-      if (action || args.length) throw new Error("Use discover without arguments.");
-      console.log(JSON.stringify(await discoverServices(baseUrl), null, 2));
+      if (action !== undefined && (action !== "--max-usdc" || args.length !== 1)) {
+        throw new Error("Use discover [--max-usdc <amount>].");
+      }
+      console.log(JSON.stringify(await discoverServices(baseUrl, fetch, { maxUsdc: args[0] }), null, 2));
       return;
     }
     if (mode === "preview") {
