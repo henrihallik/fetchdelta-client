@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.45.1";
+export const CLIENT_VERSION = "0.46.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -1232,9 +1232,7 @@ export function auditPageObservation(page, expectedUrl, { source, sample = false
     ...(bundled && { bundledSourceVerified: true }), kid, ...claims };
 }
 
-// Read the signed text, not unbound titles, suggested regions or link labels.
-// Offsets are UTF-16 indices, as in previewStart and String.slice.
-export function readPageText(receipt, url, { start = 0, chars = 4096, find, sample = false, trustedKey } = {}) {
+function verifiedPage(receipt, url, sample, trustedKey) {
   const { body, deliveryError, previewMarkdownSha256 } = receipt || {};
   if (deliveryError || typeof sample !== "boolean" ||
       (previewMarkdownSha256 !== undefined && previewMarkdownSha256 !== body?.markdownSha256)) {
@@ -1243,6 +1241,13 @@ export function readPageText(receipt, url, { start = 0, chars = 4096, find, samp
   const proof = auditPageObservation(body, url, { sample, trustedKey });
   const text = body.markdown;
   if (!text.isWellFormed()) throw Error("Invalid page text. Do not repurchase.");
+  return { proof, text };
+}
+
+// Read the signed text, not unbound titles, suggested regions or link labels.
+// Offsets are UTF-16 indices, as in previewStart and String.slice.
+export function readPageText(receipt, url, { start = 0, chars = 4096, find, sample = false, trustedKey } = {}) {
+  const { proof, text } = verifiedPage(receipt, url, sample, trustedKey);
   const split = at => at > 0 && at < text.length && /[\ud800-\udbff]/.test(text[at - 1]) &&
     /[\udc00-\udfff]/.test(text[at]);
   if (!Number.isSafeInteger(start) || start < 0 || start > text.length || split(start) ||
@@ -1278,11 +1283,43 @@ async function readPageFile(args) {
     if (!key || Object.hasOwn(opts, key) || (key !== "find" && !/^(?:0|[1-9]\d*)$/.test(args[i + 1]))) throw Error(usage);
     opts[key] = key === "find" ? args[i + 1] : Number(args[i + 1]);
   }
-  const bytes = await readBoundedFile(args[1], 32 * 1024 * 1024, "Expected a page receipt up to 32 MiB.");
-  let receipt;
-  try { receipt = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  return readPageText(await pageReceiptFile(args[1]), args[3], opts);
+}
+
+async function pageReceiptFile(path) {
+  const bytes = await readBoundedFile(path, 32 * 1024 * 1024, "Expected a page receipt up to 32 MiB.");
+  try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
   catch { throw Error("Invalid page receipt JSON."); }
-  return readPageText(receipt, args[3], opts);
+}
+
+// A buyer's previous signed resolve is independent of the shared diff baseline.
+// Neither the receipt nor the previous hash leaves this process.
+export async function checkPage(target, {
+  receipt, trustedKey, baseUrl = "https://fetchdelta.com", fetchImpl = fetch, maxUsdc = prices.resolve, network = "eip155:8453",
+} = {}) {
+  if (validateBaseUrl(baseUrl).origin !== "https://fetchdelta.com" || network !== "eip155:8453") {
+    throw Error("Page checks require the FetchDelta Base mainnet offer.");
+  }
+  const [url] = pageTargets("resolve", [target]);
+  const prior = receipt === undefined ? null : verifiedPage(receipt, url, false, trustedKey).proof;
+  const page = await previewPage(baseUrl, url, fetchImpl);
+  if (page?.url !== url || page.status !== 200 || !isHash(page.markdownSha256) ||
+      typeof page.fetchedAt !== "string" || !Number.isFinite(Date.parse(page.fetchedAt)) ||
+      !Number.isSafeInteger(page.fullMarkdownChars) || page.fullMarkdownChars < 1 ||
+      typeof page.finalUrl !== "string" || !/^https?:\/\//.test(page.finalUrl) ||
+      (prior && (sha256(page.finalUrl) !== prior.finalUrlSha256 || Date.parse(page.fetchedAt) <= Date.parse(prior.fetchedAt)))) {
+    throw Error("Invalid, stale or redirected page preview. No payment attempted.");
+  }
+  const { fetchedAt, markdownSha256, fullMarkdownChars } = page;
+  const state = !prior ? "initial" : prior.markdownSha256 === markdownSha256 ? "unchanged" : "changed";
+  const result = { paid: false, state, url, fetchedAt, markdownSha256, fullMarkdownChars,
+    ...(prior && { previousFetchedAt: prior.fetchedAt, previousMarkdownSha256: prior.markdownSha256 }) };
+  if (state === "unchanged") return { ...result, quote: null };
+  const resolveArgs = [url, "--markdown-sha256", markdownSha256];
+  const endpoint = buildEndpoint(baseUrl, "resolve", resolveArgs);
+  const check = quoteChecker(endpoint, maxUsdc, network);
+  const quote = { ...check(await inspectPayment(endpoint, fetchImpl)), method: "GET", url: endpoint.href };
+  return { ...result, resolveArgs, quote };
 }
 
 function sourceMatches(page, expected, url) {
@@ -2036,7 +2073,8 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
       (resource !== expected.href && resource !== new URL(expected.pathname, expected.origin).href)) {
     throw new Error("Payment resource does not match the requested API operation.");
   }
-  if (expected.pathname === "/api/diff" || expected.searchParams.has("productSha256")) {
+  if (expected.pathname === "/api/diff" || expected.searchParams.has("productSha256") ||
+      expected.searchParams.has("markdownSha256")) {
     const schema = mcp ? input?.inputSchema :
       paymentRequired.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams;
     if (expected.searchParams.has("productSha256") && schema?.properties?.productSha256?.type !== "string") {
@@ -2044,7 +2082,7 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
     }
     for (const key of ["sinceSha256", "markdownSha256"]) {
       if (expected.searchParams.has(key) && schema?.properties?.[key]?.type !== "string") {
-        throw new Error("Diff quote does not advertise the required change checks. No payment attempted.");
+        throw new Error("Quote does not advertise the required change checks. No payment attempted.");
       }
     }
   }
@@ -2722,6 +2760,7 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`FetchDelta client ${CLIENT_VERSION} (Node.js 22+)
   discover
   preview <url> [--include-source]
+  check page <url> [--receipt <previous-resolve-file>] (unpaid, quote only for initial or changed Markdown)
   check product <url> [--variant <id>] [--sku <sku>] [--currency <code>] (require ID or SKU, unpaid)
   audit product <url> <same selection> --receipt <file> --request-sha256 <approved quote digest> (offline)
   check lei <LEI> (free public record, byte comparison and unpaid resolve quote)
@@ -2783,6 +2822,17 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       console.log(JSON.stringify(await readWeatherFile(args)));
       return;
     }
+    const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (mode === "check" && action === "page") {
+      if (args.length !== 1 && !(args.length === 3 && args[1] === "--receipt" && args[2] && !args[2].startsWith("--"))) {
+        throw Error("Use check page <url> [--receipt <previous-resolve-file>].");
+      }
+      const receipt = args.length === 3 ? await pageReceiptFile(args[2]) : undefined;
+      console.log(JSON.stringify(await checkPage(args[0], { receipt, baseUrl,
+        maxUsdc: process.env.MAX_PAYMENT_USDC || prices.resolve, network: process.env.PAYMENT_NETWORK || "eip155:8453",
+      }), null, 2));
+      return;
+    }
     if (mode === "read" && action === "page") {
       console.log(JSON.stringify(await readPageFile(args), null, 2));
       return;
@@ -2821,7 +2871,6 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       console.log(JSON.stringify(await shortlistQa(args), null, 2));
       return;
     }
-    const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
     if (action === "product" && (mode === "check" || mode === "audit")) {
       const [target, ...flags] = args;
       const options = new Map();

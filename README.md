@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.45.1
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.46.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.45.1) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.46.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.45.1
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.46.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.45.1
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.46.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -246,6 +246,37 @@ A long page's free excerpt can start at `previewStart` instead of the navigation
 
 For one marked article, prefer `articleContent` over `mainContent` and
 slice the Markdown the same way. These offsets are not a separate digest.
+
+### Check for Changed Markdown
+
+For a public page, get a pinned **unpaid** HTTP quote without a wallet.
+Use the second form instead if you already saved a signed HTTP or MCP
+`resolve` receipt. Never send private URLs, signed links or credentials.
+
+```sh
+npx --no-install fetchdelta check page "$url"
+npx --no-install fetchdelta check page "$url" --receipt "$previous"
+```
+
+In JavaScript use `await checkPage(url, { receipt })` with the parsed
+receipt, or omit the options for the first check. The prior observation
+and complete Markdown are verified locally against the URL. Only the URL
+goes to the free preview. The previous digest is not sent. No shared
+`diff` baseline is needed or updated.
+
+- `unchanged`: `quote` is null. Use the existing receipt. No new quote or payment.
+- `initial` or `changed`: the client checks an unsigned Base USDC quote
+  for the new Markdown digest. Review `quote` against your budget.
+  Only after separate authorization pass the returned `resolveArgs`
+  as individual arguments to `pay resolve`, followed by
+  `--request-sha256 <quote.requestSha256> --receipt <new-private-file> --summary-only`.
+  Never interpolate untrusted values into a shell command.
+- Error: stop. Do not retry without the receipt to bypass verification.
+
+The current digest is an unsigned preview, not a new signed observation.
+Changes cover the full Markdown, not source bytes, redirects, table structure
+or a specific claim. A stale preview or changed final URL stops a repeat
+check. The purchase pins Markdown only. This command never schedules checks.
 
 ### Read Long Pages Offline
 
