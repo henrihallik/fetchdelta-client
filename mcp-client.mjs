@@ -228,6 +228,7 @@ export async function main(argv = process.argv.slice(2)) {
   preview market [--service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
   preview|inspect|pay data-qa (--record <file> | --records <file> --pick <recordSha256>) [--edition <hash>] [--receipt <file> for pay]
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node] [--area eu|us]
+  preview gpu --model h100 --requireDaily 1|YYYY-MM-DD|YYYY-MM-DD..YYYY-MM-DD
   inspect|pay gpu-prices [same options] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]

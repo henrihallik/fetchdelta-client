@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.49.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.50.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.49.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.50.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.49.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.50.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.49.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.50.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -985,6 +985,20 @@ Save `history.seriesSha256` from the preview or `seriesSha256` from `prepare`. S
 For a daily series check `dailyIndex` in the preview: exact GPU ID, first and last date, close count and most recent sample. A matching `gpu-prices` result includes `dailyIndex.rows`. A null index means unavailable. The all-model archive includes `dailyIndexes` for the IDs in `coverage.dailyModels`; check this separately from weekly coverage. Do not buy both products for the same data.
 
 The [United Compute GPU Price Index](https://unitedcompute.ai/gpu-price-index) ([daily data](https://unitedcompute.ai/api/v1/index?history=daily), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) uses one on-demand GPU per cloud, including marketplaces. These are not spot, multi-GPU or transaction prices. FetchDelta keeps up to 90 completed UTC days, ordered oldest first, and calculates percentage changes against exactly 1 and 7 days earlier. Missing closes are skipped, not estimated. Check the closing date, variant and cloud count.
+
+#### Required daily closes
+
+The [latest H100 close](https://fetchdelta.com/api/gpu-prices/preview?model=h100&requireDaily=1) and the exact list of available dates are free. Use one on-demand GPU without a region. The same flags work with `fetchdelta-mcp`.
+
+```sh
+fetchdelta preview gpu --model h100 --requireDaily 1
+fetchdelta preview gpu --model h100 --requireDaily 2026-12-12
+fetchdelta preview gpu --model h100 --requireDaily 2026-12-12..2026-12-14
+```
+
+Replace example dates with the completed UTC dates you need. Check `dailyIndex.gpuId`, `dailyIndex.dates` and `dailyIndex.sample`. Stop if the sample suffices or there is no `purchaseByTask.rentalComparison`. A single date requires that close. A range requires **every** date, including endpoints, at most 90 days. An old date, a gap or an unsupported model can leave no offer.
+
+The 0.02 USDC comparison includes all available `dailyIndex.rows`, not just the requested dates. The weekly product is not a substitute. Keep the same `--model`, `--requireDaily` and `--edition` on `prepare gpu-prices` and any separately authorized purchase.
 
 Both CLI buyers check coverage and pin the preview edition before signing. An optional `--edition <hash>` restricts the request to a specific edition. Check your own saved editions to avoid repeat purchases. With an explicitly authorized budget, use either client:
 

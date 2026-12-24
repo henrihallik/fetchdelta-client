@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.49.0";
+export const CLIENT_VERSION = "0.50.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -79,10 +79,16 @@ export function buildEndpoint(baseUrl, action, urls = []) {
         (key === "market" && ["spot", "on_demand"].includes(value)) ||
         (key === "placement" && ["any", "single_node"].includes(value)) ||
         (key === "area" && ["eu", "us"].includes(value)) ||
+        (key === "requireDaily" && requiredCloses(value) !== null) ||
         (["gpus", "minVram", "hours"].includes(key) && /^[1-9]\d{0,3}$/.test(value) &&
           Number(value) <= (key === "hours" ? 8760 : 1024)));
       if (!urls[i].startsWith("--") || !valid || endpoint.searchParams.has(key)) throw new Error("Invalid or repeated GPU option.");
       endpoint.searchParams.set(key, value);
+    }
+    const gpu = endpoint.searchParams;
+    if (gpu.has("requireDaily") && (gpu.get("model")?.toLowerCase() === "any" || gpu.has("area") ||
+        gpu.get("market") === "spot" || Number(gpu.get("gpus") ?? 1) !== 1)) {
+      throw new Error("Daily closes require one on-demand GPU, a specific model and no area filter.");
     }
     return endpoint;
   }
@@ -475,7 +481,42 @@ export const gpuLocations = {
   ]),
 };
 
-function matchesGpuWorkload(endpoint, result, rows) {
+function utcDay(date) {
+  const ms = Date.parse(date);
+  return typeof date === "string" && Number.isFinite(ms) &&
+    new Date(ms).toISOString().slice(0, 10) === date ? ms : NaN;
+}
+
+function requiredCloses(value) {
+  if (value === "1") return [];
+  if (!/^\d{4}-\d{2}-\d{2}(?:\.\.\d{4}-\d{2}-\d{2})?$/.test(value)) return null;
+  const [from, to = from] = value.split("..").map(utcDay);
+  const days = (to - from) / 86400000 + 1;
+  if (!(days >= 1 && days <= 90)) return null;
+  return Array.from({ length: days }, (_, i) => new Date(from + i * 86400000).toISOString().slice(0, 10));
+}
+
+function matchesDaily(query, index, required, preview) {
+  if (query?.requireDaily !== (required ?? undefined)) return false;
+  if (required == null) return true;
+  const requested = requiredCloses(required);
+  if (!requested || query.area || query.market !== "on_demand" || query.gpus !== 1 ||
+      typeof index?.gpuId !== "string" || !/-\d+gb$/.test(index.gpuId)) return false;
+  const vramGb = Number(/-(\d+)gb$/.exec(index.gpuId)[1]);
+  const model = index.gpuId.replace(/-\d+gb$/, "").replace(/^(a100|v100)-(pcie|sxm)$/, "$1-$2-" + vramGb);
+  if (!matchesGpuModel(query.model, { model, vramGb }) || vramGb < (query.minVram ?? 0)) return false;
+  const dates = preview ? index.dates : Array.isArray(index.rows) && index.rows.map(row => row?.date);
+  if (!Array.isArray(dates) || dates.length < 2 || dates.length > 90 ||
+      !dates.every((date, i) => Number.isFinite(utcDay(date)) && (!i || dates[i - 1] < date)) ||
+      !requested.every(date => dates.includes(date))) return false;
+  const valid = row => [row?.low, row?.high, row?.close].every(n => Number.isFinite(n) && n > 0) &&
+    row.low <= row.close && row.close <= row.high && Number.isSafeInteger(row.clouds) && row.clouds >= 5;
+  return preview ? index.closes === dates.length && index.firstDate === dates[0] &&
+    index.latestDate === dates.at(-1) && index.sample?.date === index.latestDate && valid(index.sample)
+    : index.rows.every(valid);
+}
+
+function matchesGpuWorkload(endpoint, result, rows, preview = false) {
   const params = endpoint.searchParams;
   const q = result.query;
   const placement = params.get("placement") ?? "any";
@@ -484,6 +525,7 @@ function matchesGpuWorkload(endpoint, result, rows) {
     q.market === (params.get("market") ?? "on_demand") &&
     q.minVram === (params.has("minVram") ? Number(params.get("minVram")) : null) &&
     q.placement === placement && q.area === (params.get("area") ?? undefined) &&
+    matchesDaily(q, result.dailyIndex, params.get("requireDaily"), preview) &&
     (!q.area || (result.benchmark === null && result.dailyIndex === null)) && validGpuRows(q, rows);
 }
 
@@ -567,11 +609,15 @@ export function checkGpuPreview(endpoint, preview) {
     throw new Error("Missing or changed GPU edition. Inspect the free preview before paying.");
   }
   checkCutoff(endpoint, preview);
+  if (endpoint.pathname === "/api/gpu-prices" && endpoint.searchParams.has("requireDaily") &&
+      !matchesDaily(preview.query, preview.dailyIndex, endpoint.searchParams.get("requireDaily"), true)) {
+    throw new Error("Missing or inconsistent required daily GPU closes. No payment attempted.");
+  }
   if (endpoint.pathname === "/api/gpu-prices" && (preview.comparisonAvailable !== true ||
       !Number.isSafeInteger(preview.providers) || preview.providers < 2)) {
     throw new Error("Fewer than two matching GPU providers.");
   }
-  if (endpoint.pathname === "/api/gpu-prices" && (!matchesGpuWorkload(endpoint, preview, preview.sample) ||
+  if (endpoint.pathname === "/api/gpu-prices" && (!matchesGpuWorkload(endpoint, preview, preview.sample, true) ||
       preview.sample.length !== 1 || !validGpuCosts(preview, preview.sample))) {
     throw new Error("GPU preview does not match the requested workload.");
   }
@@ -2991,6 +3037,7 @@ export async function main(argv = process.argv.slice(2)) {
   audit seller --receipt <file> (offline)
   audit market --receipt <file> (offline, full report or category scout)
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node] [--area eu|us]
+  preview gpu --model h100 --requireDaily 1|YYYY-MM-DD|YYYY-MM-DD..YYYY-MM-DD
   audit gpu [same options, or --receipt <gpu-prices-receipt>] (read-only)
   audit pricing-snapshot --receipt <file> (offline)
   compare pricing-snapshot --receipt <file> (offline)
