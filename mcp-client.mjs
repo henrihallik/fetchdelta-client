@@ -46,6 +46,7 @@ function callParams(baseUrl, action, urls, retainAccess = false) {
       action.startsWith("x402-") || action.startsWith("gpu-") || action === "weather"
       ? Object.fromEntries(endpoint.searchParams) : { urls: endpoint.searchParams.getAll("url"),
         ...(endpoint.searchParams.has("includeSource") ? { includeSource: true } : {}),
+        ...(endpoint.searchParams.has("maxResultBytes") ? { maxResultBytes: Number(endpoint.searchParams.get("maxResultBytes")) } : {}),
         ...(endpoint.searchParams.has("sourceSha256") ? { sourceSha256: endpoint.searchParams.get("sourceSha256") } : {}),
         ...(endpoint.searchParams.has("sinceSha256") ? { sinceSha256: endpoint.searchParams.get("sinceSha256") } : {}),
         ...(endpoint.searchParams.has("tableSha256") ? { tableSha256: endpoint.searchParams.get("tableSha256") } : {}),
@@ -83,7 +84,7 @@ async function quoteMcp(client, params) {
 }
 
 async function pinMcp(client, baseUrl, action, urls, expected, recoverable = false) {
-  let expectedComparison, weather;
+  let expectedComparison, weather, resolveMinBytes;
   if (action.startsWith("gpu-")) {
     const preview = await client.callTool({ name: "preview_gpu", arguments: Object.fromEntries(expected.searchParams) });
     if (preview.isError) throw new Error(preview.structuredContent?.error || "GPU preview unavailable.");
@@ -106,15 +107,16 @@ async function pinMcp(client, baseUrl, action, urls, expected, recoverable = fal
   }
   if (action === "pricing-snapshot" || action === "diff" || (action === "page-watch-30d" && params.arguments.productSha256) || (action === "resolve" &&
       (params.arguments.sourceSha256 || params.arguments.tableSha256 || params.arguments.markdownSha256 ||
-       params.arguments.companySha256 || params.arguments.productSha256))) {
+       params.arguments.companySha256 || params.arguments.productSha256 || params.arguments.maxResultBytes))) {
     const check = action === "pricing-snapshot" ? pinPriceEvidence : action === "diff" ? pinDiff : checkPagePins;
-    await check(expected, async url => {
+    const checked = await check(expected, async url => {
       const preview = await client.callTool({ name: "preview_page", arguments: {
         url, ...(params.arguments.includeSource && { includeSource: true }),
       } });
       if (preview.isError) throw new Error("Page preview unavailable. No payment attempted.");
       return checkRecoveryPreview(preview.structuredContent, url, recoverable);
     });
+    if (action === "resolve") resolveMinBytes = checked?.resolveMinBytes;
     if (action === "pricing-snapshot") params.arguments.evidence = expected.searchParams.get("evidence");
     if (action === "diff" && expected.searchParams.has("markdownSha256")) {
       params.arguments.markdownSha256 = expected.searchParams.get("markdownSha256");
@@ -126,7 +128,7 @@ async function pinMcp(client, baseUrl, action, urls, expected, recoverable = fal
     weather = checkWeatherPreview(preview.structuredContent, expected);
     params.arguments.edition = expected.searchParams.get("edition");
   }
-  return { params, qaPin, expectedComparison, weather };
+  return { params, qaPin, expectedComparison, weather, resolveMinBytes };
 }
 
 // Require a plain, non-auto-paying MCP transport, as for inspectMcp.
@@ -135,11 +137,11 @@ export async function prepareMcp(client, baseUrl, action, urls = [], {
 } = {}) {
   const expected = buildEndpoint(baseUrl, action, action === "data-qa" ? [] : urls);
   const check = quoteChecker(expected, maxUsdc, network, true);
-  const { params, qaPin, expectedComparison, weather } = await pinMcp(client, baseUrl, action, urls, expected);
+  const { params, qaPin, expectedComparison, weather, resolveMinBytes } = await pinMcp(client, baseUrl, action, urls, expected);
   const quote = await quoteMcp(client, structuredClone(params));
   return {
     ...check(quote, qaPin, expectedComparison), url: new URL("/mcp", expected.origin).href,
-    method: "tools/call", params, ...(weather && { weather }),
+    method: "tools/call", params, ...(weather && { weather }), ...(resolveMinBytes && { resolveMinBytes }),
   };
 }
 
@@ -243,7 +245,8 @@ export async function main(argv = process.argv.slice(2)) {
   inspect page-watch-30d <url> [url...] --product-sha256 <hash[,hash...]>
   inspect|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash> | --product-sha256 <hash>] [--receipt <file>]
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
-  pay resolve: append --summary-only after --receipt <file>. Use fetchdelta read page to read it offline.
+  pay resolve: append --summary-only after --receipt <file>. Use fetchdelta read page or read table offline.
+  resolve and pricing-snapshot: --max-result-bytes N caps HTTP JSON before settlement, not headers or MCP framing.
   pay weather: append --request-sha256 <approved digest> --receipt <file> --summary-only [--recoverable].
   Use fetchdelta read weather to read the saved forecast offline.
   prepare <action> [same arguments as inspect] (unpaid, checked MCP tool, arguments and amount)

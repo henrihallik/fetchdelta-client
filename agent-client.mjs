@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.52.0";
+export const CLIENT_VERSION = "0.53.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -133,6 +133,15 @@ export function buildEndpoint(baseUrl, action, urls = []) {
       throw new Error("A service selects its own category.");
     }
     return endpoint;
+  }
+  if ((action === "resolve" || action === "pricing-snapshot") && Array.isArray(urls) && urls.includes("--max-result-bytes")) {
+    const index = urls.indexOf("--max-result-bytes"), bytes = urls[index + 1];
+    if (index < 1 || index !== urls.lastIndexOf("--max-result-bytes") ||
+        typeof bytes !== "string" || !/^[1-9]\d{0,7}$/.test(bytes) || Number(bytes) > 33554432) {
+      throw Error("Use one --max-result-bytes integer from 1 to 33554432 after the URL.");
+    }
+    endpoint.searchParams.set("maxResultBytes", bytes);
+    urls = urls.toSpliced(index, 2);
   }
   if (action === "page-watch-30d" && Array.isArray(urls) && urls.includes("--product-sha256")) {
     if (urls.indexOf("--product-sha256") !== urls.length - 2) throw new Error("Put --product-sha256 and its list after all URLs.");
@@ -1394,24 +1403,74 @@ export function readPageText(receipt, url, { start = 0, chars = 4096, find, samp
   return { ...info, start, end, nextStart: end < text.length ? end : null, text: text.slice(start, end) };
 }
 
-async function readPageFile(args) {
-  const usage = "Use read page --receipt <file> --url <requested-url> [--start N] [--chars N] [--find <literal>] [--sample].";
+// Project only grid values covered by the signed observation, never arbitrary receipt metadata.
+export function readPageTable(receipt, url, { table, start = 0, rows = 10, column, sample = false, trustedKey } = {}) {
+  const { proof } = verifiedPage(receipt, url, sample, trustedKey);
+  const { body, previewTableSha256 } = receipt;
+  if (proof.status !== 200 || !verifyTables(body, previewTableSha256 === undefined ? proof.tableSha256 : previewTableSha256)) {
+    throw Error("Expected complete, matching table evidence from an HTTP 200 page. Do not repurchase.");
+  }
+  const grid = Number.isSafeInteger(table) && body.tables[table];
+  if (!grid || !Number.isSafeInteger(start) || start < 0 || start >= grid.rows.length ||
+      !Number.isSafeInteger(rows) || rows < 1 || rows > 25 ||
+      (column !== undefined && (!Number.isSafeInteger(column) || column < 0 || column >= grid.rows[0].length))) {
+    throw Error("Use zero-based table, start and optional column indices within the grid, and 1-25 rows.");
+  }
+  const result = { sample, observationVerified: true, fetchedAt: proof.fetchedAt,
+    observationSha256: proof.observationSha256, tableSha256: proof.tableSha256,
+    tableCount: body.tables.length, table, caption: grid.caption, headerRows: grid.headerRows,
+    rowCount: grid.rows.length, columns: grid.rows[0].length, column: column ?? null,
+    start, end: start, nextStart: null, rows: [] };
+  // Keep the compact JSON within 24 KiB, reserving room for both cursor values and the newline.
+  let remaining = 24 * 1024 - Buffer.byteLength(JSON.stringify(result)) - 40;
+  for (const row of grid.rows.slice(start, start + rows)) {
+    const cells = column === undefined ? row : [row[column]];
+    remaining -= Buffer.byteLength(JSON.stringify(cells)) + 1;
+    if (remaining < 0) break;
+    result.rows.push(cells);
+    result.end++;
+  }
+  if (!result.rows.length) throw Error("Row exceeds the output limit. Select one --column N.");
+  if (result.end < grid.rows.length) result.nextStart = result.end;
+  return result;
+}
+
+async function readPageFile(args, table) {
+  const usage = table
+    ? "Use read table --receipt <file> --url <requested-url> --table N [--start N] [--rows N] [--column N] [--sample]."
+    : "Use read page --receipt <file> --url <requested-url> [--start N] [--chars N] [--find <literal>] [--sample].";
   const opts = { sample: args.at(-1) === "--sample" };
   if (opts.sample) args.pop();
   if (args[0] !== "--receipt" || !args[1] || args[2] !== "--url" || !args[3] || args.length % 2) throw Error(usage);
-  const keys = new Map([["--start", "start"], ["--chars", "chars"], ["--find", "find"]]);
+  const keys = new Map(table
+    ? [["--table", "table"], ["--start", "start"], ["--rows", "rows"], ["--column", "column"]]
+    : [["--start", "start"], ["--chars", "chars"], ["--find", "find"]]);
   for (let i = 4; i < args.length; i += 2) {
     const key = keys.get(args[i]);
     if (!key || Object.hasOwn(opts, key) || (key !== "find" && !/^(?:0|[1-9]\d*)$/.test(args[i + 1]))) throw Error(usage);
     opts[key] = key === "find" ? args[i + 1] : Number(args[i + 1]);
   }
-  return readPageText(await pageReceiptFile(args[1]), args[3], opts);
+  if (table && !Object.hasOwn(opts, "table")) throw Error(usage);
+  const read = table ? readPageTable : readPageText;
+  return read(await pageReceiptFile(args[1]), args[3], opts);
 }
 
 async function pageReceiptFile(path) {
   const bytes = await readBoundedFile(path, 32 * 1024 * 1024, "Expected a page receipt up to 32 MiB.");
   try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
   catch { throw Error("Invalid page receipt JSON."); }
+}
+
+function previewSize(page, url) {
+  const resolveMinBytes = page?.resolveMinBytes;
+  if (page?.url === url && Number.isSafeInteger(resolveMinBytes) && resolveMinBytes > 0) return { resolveMinBytes };
+}
+
+async function resolveQuote(baseUrl, args, page, fetchImpl, maxUsdc, network) {
+  const endpoint = buildEndpoint(baseUrl, "resolve", args);
+  const check = quoteChecker(endpoint, maxUsdc, network);
+  return { ...check(await inspectPayment(endpoint, fetchImpl)), method: "GET", url: endpoint.href,
+    ...previewSize(page, endpoint.searchParams.get("url")) };
 }
 
 // A buyer's previous signed resolve is independent of the shared diff baseline.
@@ -1438,9 +1497,7 @@ export async function checkPage(target, {
     ...(prior && { previousFetchedAt: prior.fetchedAt, previousMarkdownSha256: prior.markdownSha256 }) };
   if (state === "unchanged") return { ...result, quote: null };
   const resolveArgs = [url, "--markdown-sha256", markdownSha256];
-  const endpoint = buildEndpoint(baseUrl, "resolve", resolveArgs);
-  const check = quoteChecker(endpoint, maxUsdc, network);
-  const quote = { ...check(await inspectPayment(endpoint, fetchImpl)), method: "GET", url: endpoint.href };
+  const quote = await resolveQuote(baseUrl, resolveArgs, page, fetchImpl, maxUsdc, network);
   return { ...result, resolveArgs, quote };
 }
 
@@ -1521,9 +1578,7 @@ export async function checkEcb({
     tableSha256: table.tableSha256, ...(prior && { previousAsOf: prior.asOf }) };
   if (state === "unchanged") return { ...result, quote: null };
   const resolveArgs = [ecbUrl, "--table-sha256", table.tableSha256, "--markdown-sha256", page.markdownSha256];
-  const endpoint = buildEndpoint(baseUrl, "resolve", resolveArgs);
-  const check = quoteChecker(endpoint, maxUsdc, network);
-  const quote = { ...check(await inspectPayment(endpoint, fetchImpl)), method: "GET", url: endpoint.href };
+  const quote = await resolveQuote(baseUrl, resolveArgs, page, fetchImpl, maxUsdc, network);
   return { ...result, resolveArgs, quote };
 }
 
@@ -1593,9 +1648,7 @@ export async function checkProduct(target, selection, {
   }
   const declared = selectOffer(identities, selection, currency, "No payment attempted.");
   const resolveArgs = [target, "--product-sha256", pin];
-  const endpoint = buildEndpoint(baseUrl, "resolve", resolveArgs);
-  const check = quoteChecker(endpoint, maxUsdc, network);
-  const quote = { ...check(await inspectPayment(endpoint, fetchImpl)), method: "GET", url: endpoint.href };
+  const quote = await resolveQuote(baseUrl, resolveArgs, page, fetchImpl, maxUsdc, network);
   return { paid: false, requested: selection, declared, name, currency, count, availabilityCount,
     productSha256: pin, resolveArgs, quote,
     scope: "Page declarations only. Not a live selector, stock count or supplier confirmation." };
@@ -1629,8 +1682,9 @@ export async function checkPagePins(endpoint, preview) {
     return;
   }
   const all = [...pins, ...hashes, ...sources, ...profiles, ...products];
+  const limit = endpoint.searchParams.get("maxResultBytes");
   if (targets.length !== 1 || pins.length > 1 || hashes.length > 1 || sources.length > 1 || profiles.length > 1 || products.length > 1 ||
-      !all.length || !all.every(isHash)) throw new Error("Invalid page pins or URL.");
+      (!all.length && !limit) || !all.every(isHash)) throw new Error("Invalid page pins or URL.");
   const include = endpoint.searchParams.getAll("includeSource");
   if (products.length) checkProductUrl(targets[0], endpoint.searchParams);
   if (profiles.length) {
@@ -1642,6 +1696,10 @@ export async function checkPagePins(endpoint, preview) {
     checkSourceUrl(targets[0]);
   }
   const page = await preview(targets[0], include.length === 1);
+  const size = previewSize(page, targets[0]);
+  if (limit && (!size || size.resolveMinBytes > Number(limit))) {
+    throw Error("Cannot confirm a page minimum within maxResultBytes. No payment attempted.");
+  }
   if (products.length) checkProductPreview(page, targets[0], products[0]);
   if (profiles.length) {
     const info = page?.companyPreview;
@@ -1662,12 +1720,12 @@ export async function checkPagePins(endpoint, preview) {
       !Number.isInteger(page.fullMarkdownChars) || page.fullMarkdownChars < 1)) {
     throw new Error("Markdown missing or changed. Preview again before paying.");
   }
-  if (!pins.length) return;
   const info = page?.tablePreview;
-  if (page?.url !== targets[0] || info?.tableSha256 !== pins[0] || info.truncated !== false ||
-      !Number.isInteger(info.count) || info.count < 1 || !info.sample?.rows?.length) {
+  if (pins.length && (page?.url !== targets[0] || info?.tableSha256 !== pins[0] || info.truncated !== false ||
+      !Number.isInteger(info.count) || info.count < 1 || !info.sample?.rows?.length)) {
     throw new Error("Tables missing, incomplete or changed. Preview again before paying.");
   }
+  return size;
 }
 
 export async function pinDiff(endpoint, preview) {
@@ -2599,7 +2657,8 @@ export function purchaseArgs(mode, args, action) {
 
 export function pageReceiptSummary(receipt, receiptPath) {
   return { receiptFile: receiptPath, status: receipt.status, transaction: receipt.payment.transaction,
-    markdownSha256: receipt.body.markdownSha256, totalChars: receipt.body.markdown?.length };
+    markdownSha256: receipt.body.markdownSha256, totalChars: receipt.body.markdown?.length,
+    ...(receipt.previewTableSha256 && { tableSha256: receipt.body.tableSha256, tableCount: receipt.body.tables.length }) };
 }
 
 export function purchaseSummary(action, receipt, receiptPath) {
@@ -2875,8 +2934,8 @@ async function pinPurchase(endpoint, fetchImpl, recoverable = false) {
     await pinDiff(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
   }
   if ((endpoint.pathname === "/api/page-watch-30d" && endpoint.searchParams.has("productSha256")) ||
-      (endpoint.pathname === "/api/resolve" && ["sourceSha256", "tableSha256", "markdownSha256", "companySha256", "productSha256", "includeSource"].some(k => endpoint.searchParams.has(k)))) {
-    await checkPagePins(endpoint, preview);
+      (endpoint.pathname === "/api/resolve" && [...Object.keys(resolvePinFlags), "includeSource", "maxResultBytes"].some(k => endpoint.searchParams.has(k)))) {
+    return await checkPagePins(endpoint, preview) ?? {};
   }
   if (endpoint.pathname === "/api/pricing-snapshot") {
     await pinPriceEvidence(endpoint, preview);
@@ -2910,6 +2969,7 @@ export function quoteChecker(endpoint, maxUsdc, network = "eip155:8453", mcp = f
     return {
       action, requestSha256: requestSha256(endpoint, qaPin), paid: false, x402Version: 2,
       scheme, network, asset, payTo, amount, usdc: String(Number(amount) / 1e6), maxTimeoutSeconds,
+      ...(endpoint.searchParams.has("maxResultBytes") && { maxResultBytes: Number(endpoint.searchParams.get("maxResultBytes")) }),
       ...(qaPin ? { previewQa: qaPin } : {}),
       ...(action === "gpu-series" ? { seriesSha256: comparisonSha256 } :
         comparisonSha256 && action === "x402-scout" ? { scoutSha256: comparisonSha256 } :
@@ -2927,10 +2987,11 @@ export async function preparePurchase(baseUrl, action, args = [], {
   const endpoint = buildEndpoint(baseUrl, action, body ? [] : args);
   const check = quoteChecker(endpoint, maxUsdc, network);
   const qaPin = body && pinQa(body, await previewQa(baseUrl, body, fetchImpl));
-  const { expectedComparison, weather } = body ? {} : await pinPurchase(endpoint, fetchImpl);
+  const { expectedComparison, weather, resolveMinBytes } = body ? {} : await pinPurchase(endpoint, fetchImpl);
   const quote = await inspectPayment(endpoint, fetchImpl, body);
   return {
     ...check(quote, qaPin, expectedComparison), method: body ? "POST" : "GET", url: endpoint.href,
+    ...(resolveMinBytes && { resolveMinBytes }),
     ...(weather && { weather }),
     ...(body ? { body, contentType: "application/json" } : {}),
   };
@@ -2957,7 +3018,7 @@ function recoveryEndpoint(action, recovery) {
   const endpoint = buildEndpoint(recoveryOrigin, action, recovery.args);
   if (action === "pricing-snapshot") {
     const pins = recovery.evidence?.split(",");
-    if (!pins || pins.length !== recovery.args.length || !pins.every(isHash)) throw Error("Invalid price evidence.");
+    if (!pins || pins.length !== endpoint.searchParams.getAll("url").length || !pins.every(isHash)) throw Error("Invalid price evidence.");
     endpoint.searchParams.set("evidence", recovery.evidence);
   } else if (recovery.evidence !== undefined || (action !== "resolve" && !isHash(endpoint.searchParams.get("edition")))) {
     throw Error("Invalid recovery pins.");
@@ -2971,6 +3032,7 @@ function recoveryEndpoint(action, recovery) {
 export function newRecovery(endpoint, expectedComparison) {
   const action = endpoint.pathname.slice(5), q = endpoint.searchParams;
   const args = PRODUCTS[action].maxUrls ? q.getAll("url") : [...q].flatMap(([k, v]) => ["--" + k, v]);
+  if (PRODUCTS[action].maxUrls && q.has("maxResultBytes")) args.push("--max-result-bytes", q.get("maxResultBytes"));
   if (action === "resolve") {
     if (q.has("includeSource")) args.push("--include-source");
     for (const [field, flag] of Object.entries(resolvePinFlags)) if (q.has(field)) args.push(flag, q.get(field));
@@ -3145,8 +3207,10 @@ export async function main(argv = process.argv.slice(2)) {
   audit product-watch --receipt <private-watch-receipt> (offline, initial offers only)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
   read page --receipt <file> --url <requested-url> [--start N] [--chars N] [--find <literal>] [--sample] (offline)
+  read table --receipt <file> --url <requested-url> --table N [--start N] [--rows N] [--column N] [--sample] (offline)
   ${weatherReadUsage.slice(4)} (offline)
   pay resolve: append --summary-only after --receipt <file> to omit page content from stdout.
+  resolve and pricing-snapshot: --max-result-bytes N caps HTTP JSON before settlement, not headers or MCP framing.
   pay weather: append --request-sha256 <approved digest> --receipt <file> --summary-only [--recoverable].
   audit page --receipt <file> --url <requested-url> [--source <original-bytes> | --extract-source <new-file>] [--sample] (offline)
     observationSha256 covers the compact signed JWS, with no trailing newline. No timestamp request is sent.
@@ -3215,8 +3279,9 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       }), null, 2));
       return;
     }
-    if (mode === "read" && action === "page") {
-      console.log(JSON.stringify(await readPageFile(args), null, 2));
+    if (mode === "read" && (action === "page" || action === "table")) {
+      const table = action === "table";
+      console.log(JSON.stringify(await readPageFile(args, table), null, table ? 0 : 2));
       return;
     }
     if (mode === "recover") {
