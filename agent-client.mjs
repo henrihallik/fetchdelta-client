@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.55.0";
+export const CLIENT_VERSION = "0.56.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -28,7 +28,7 @@ const BASE_RECEIVER = "0x788aa4a08da3025c5b5a68be80752ca244e73158";
 const recoveryOrigin = "https://fetchdelta.com";
 const recoveryHeader = "X-FetchDelta-Recovery";
 const checkpointLimit = 2 * 1024 * 1024;
-const recoverableActions = ["gpu-prices", "gpu-series", "gpu-history", "weather", "x402-market", "x402-scout", "resolve", "pricing-snapshot"];
+const recoverableActions = ["gpu-prices", "gpu-series", "gpu-history", "weather", "x402-market", "x402-scout", "resolve", "pricing-snapshot", "page-watch-30d"];
 const resolvePinFlags = {
   markdownSha256: "--markdown-sha256", sourceSha256: "--source-sha256", tableSha256: "--table-sha256",
   companySha256: "--company-sha256", productSha256: "--product-sha256",
@@ -1834,6 +1834,13 @@ export async function checkPagePins(endpoint, preview) {
   const profiles = endpoint.searchParams.getAll("companySha256");
   const products = endpoint.searchParams.getAll("productSha256");
   if (endpoint.pathname === "/api/page-watch-30d") {
+    if (!products.length && targets.length && endpoint.searchParams.size === targets.length) {
+      for (const url of targets) {
+        const page = await preview(url, false);
+        if (page?.watchPreview?.fits !== true) throw Error("Page is not ready for a text watch. No payment attempted.");
+      }
+      return;
+    }
     if (products.length !== 1 || endpoint.searchParams.size !== targets.length + 1) throw new Error("Invalid product watch parameters.");
     const list = productWatchPins(targets, products[0]);
     for (const [i, url] of targets.entries()) checkProductPreview(await preview(url, false), url, list[i], true);
@@ -2919,6 +2926,22 @@ function validWatchProduct(row, url, pin) {
     row.product.offers.every(o => o.availability && (o.variant || o.sku));
 }
 
+function validWatchActivation(endpoint, { body, status }) {
+  const { watch, access, initialResults } = body;
+  const urls = endpoint.searchParams.getAll("url");
+  return body.ok === true && body.product === "page-watch-30d" &&
+    typeof watch?.id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(watch.id) &&
+    watch.statusUrl === endpoint.origin + "/api/page-watch-30d/" + watch.id &&
+    (status === 200 && watch.status === "active" || status === 202 && watch.status === "pending") &&
+    watch.cadence === "daily" && watch.durationDays === 30 &&
+    watch.mode === (endpoint.searchParams.has("productSha256") ? "product" : undefined) &&
+    access?.scheme === "Bearer" && access.authorization === "Bearer " + access.token &&
+    Array.isArray(watch.urls) && watch.urls.length === urls.length &&
+    Array.isArray(initialResults) && initialResults.length === urls.length && urls.every((url, i) =>
+      watch.urls[i] === url && initialResults[i]?.url === url && initialResults[i].ok === true &&
+      initialResults[i].baselineCreated === true && initialResults[i].hasChanges === false);
+}
+
 export function verifyProductWatch({ body, previewProductWatch: pins }) {
   const { watch, initialResults } = body || {};
   return watch?.mode === "product" && ["active", "pending"].includes(watch.status) && watch.cadence === "daily" &&
@@ -3046,6 +3069,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   } else if (endpoint.pathname === "/api/page-watch-30d" &&
       (typeof body.access?.token !== "string" || !/^[0-9a-f]{64}$/i.test(body.access.token))) {
     deliveryError ||= "Paid watch response has no valid access token";
+  } else if (authorization?.recoverable && endpoint.pathname === "/api/page-watch-30d" &&
+      !validWatchActivation(endpoint, receipt)) {
+    deliveryError ||= "Watch activation does not match the purchase";
   }
   if (!deliveryError && authorization?.recoverable && (endpoint.pathname === "/api/resolve"
     ? body.status !== 200 || body.finalUrl !== endpoint.searchParams.get("url")
@@ -3099,7 +3125,7 @@ async function pinPurchase(endpoint, fetchImpl, recoverable = false) {
   if (endpoint.pathname === "/api/diff") {
     await pinDiff(endpoint, target => previewPage(endpoint.origin, target, fetchImpl));
   }
-  if ((endpoint.pathname === "/api/page-watch-30d" && endpoint.searchParams.has("productSha256")) ||
+  if ((endpoint.pathname === "/api/page-watch-30d" && (recoverable || endpoint.searchParams.has("productSha256"))) ||
       (endpoint.pathname === "/api/resolve" && [...Object.keys(resolvePinFlags), "includeSource", "maxResultBytes"].some(k => endpoint.searchParams.has(k)))) {
     return await checkPagePins(endpoint, preview) ?? {};
   }
@@ -3169,7 +3195,7 @@ export function checkRecoveryOptions(endpoint, { recoverable = false, receiptPat
       !recoverableActions.some(action => PRODUCTS[action].path === endpoint.pathname)))) {
     throw Error("Recovery needs an eligible FetchDelta Base purchase with --receipt.");
   }
-  if (recoverable && ["/api/resolve", "/api/pricing-snapshot"].includes(endpoint.pathname)) {
+  if (recoverable && ["/api/resolve", "/api/pricing-snapshot", "/api/page-watch-30d"].includes(endpoint.pathname)) {
     const q = endpoint.searchParams, targets = q.getAll("url");
     if (!targets.length || new Set(targets).size !== targets.length || targets.some(raw => {
       const url = new URL(raw);
@@ -3186,7 +3212,7 @@ function recoveryEndpoint(action, recovery) {
     const pins = recovery.evidence?.split(",");
     if (!pins || pins.length !== endpoint.searchParams.getAll("url").length || !pins.every(isHash)) throw Error("Invalid price evidence.");
     endpoint.searchParams.set("evidence", recovery.evidence);
-  } else if (recovery.evidence !== undefined || (action !== "resolve" && !isHash(endpoint.searchParams.get("edition")))) {
+  } else if (recovery.evidence !== undefined || (!PRODUCTS[action].maxUrls && !isHash(endpoint.searchParams.get("edition")))) {
     throw Error("Invalid recovery pins.");
   }
   checkRecoveryOptions(endpoint, { recoverable: true, receiptPath: true });
@@ -3198,6 +3224,7 @@ function recoveryEndpoint(action, recovery) {
 export function newRecovery(endpoint, expectedComparison) {
   const action = endpoint.pathname.slice(5), q = endpoint.searchParams;
   const args = PRODUCTS[action].maxUrls ? q.getAll("url") : [...q].flatMap(([k, v]) => ["--" + k, v]);
+  if (action === "page-watch-30d" && q.has("productSha256")) args.push("--product-sha256", q.get("productSha256"));
   if (PRODUCTS[action].maxUrls && q.has("maxResultBytes")) args.push("--max-result-bytes", q.get("maxResultBytes"));
   if (action === "resolve") {
     if (q.has("includeSource")) args.push("--include-source");
@@ -3305,8 +3332,9 @@ export async function recoverPurchase(path, output, fetchImpl = fetch) {
       method: "GET", headers: { accept: "application/json", authorization: "Bearer fd1_" + recovery.key },
       redirect: "error", cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(30000),
     });
-    if (response.status !== 200 || response.headers.get(recoveryHeader) !== "recovered-v1") throw Error();
-    receipt = { status: 200, payment: decodeHeader(response.headers.get("Payment-Response")),
+    if (!(response.status === 200 || response.status === 202 && action === "page-watch-30d") ||
+        response.headers.get(recoveryHeader) !== "recovered-v1") throw Error();
+    receipt = { status: response.status, payment: decodeHeader(response.headers.get("Payment-Response")),
       body: await response.json(), deliveryJws: response.headers.get("X-FetchDelta-Receipt") };
     if (damaged && receipt.payment?.transaction?.toLowerCase() !== pending.payment.transaction.toLowerCase()) throw Error();
     await finishPurchase(endpoint, receipt, null, undefined, recovery.expectedComparison, undefined, auth);
@@ -3318,7 +3346,9 @@ export async function recoverPurchase(path, output, fetchImpl = fetch) {
     await file.writeFile(JSON.stringify({ ...receipt, authorization: auth }, null, 2) + "\n");
     await file.sync();
   } finally { await file.close(); }
-  return { recovered: true, paidAgain: false, action, transaction: receipt.payment.transaction, receiptFile: output };
+  return { recovered: true, paidAgain: false, action, transaction: receipt.payment.transaction, receiptFile: output,
+    ...(action === "page-watch-30d" && { activation: receipt.body.watch.status,
+      ...(receipt.status === 202 && { warning: "Poll privately now. Activation may expire 15 minutes after purchase. Do not repurchase." }) }) };
 }
 
 export async function pollWatch(receipt, baseUrl, fetchImpl = fetch) {
@@ -3400,7 +3430,7 @@ export async function main(argv = process.argv.slice(2)) {
   prepare <action> [same arguments as inspect] (unpaid, checked URL and amount)
   reconcile <private-receipt-file> <rpc-transaction-receipt-file> (offline, no finality check)
   pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>] [--recoverable]
-  --recoverable (last): GPU, weather, market, pinned resolve or pricing-snapshot on FetchDelta Base. Requires --receipt.
+  --recoverable (last): GPU, weather, market, pinned resolve, pricing-snapshot or page-watch-30d on FetchDelta Base. Requires --receipt.
   Pages: distinct direct public HTTPS URLs without query strings. Keeps private URLs locally and an encrypted seller copy.
   recover --receipt <pending-file> --out <new-file> (up to 24h, no wallet or new payment)
   poll <receipt-file>

@@ -105,7 +105,7 @@ async function pinMcp(client, baseUrl, action, urls, expected, recoverable = fal
     if (preview.isError) throw new Error("Card preview unavailable. No payment attempted.");
     qaPin = pinQa(params.arguments, preview.structuredContent);
   }
-  if (action === "pricing-snapshot" || action === "diff" || (action === "page-watch-30d" && params.arguments.productSha256) || (action === "resolve" &&
+  if (action === "pricing-snapshot" || action === "diff" || (action === "page-watch-30d" && (recoverable || params.arguments.productSha256)) || (action === "resolve" &&
       (params.arguments.sourceSha256 || params.arguments.tableSha256 || params.arguments.markdownSha256 ||
        params.arguments.companySha256 || params.arguments.productSha256 || params.arguments.maxResultBytes))) {
     const check = action === "pricing-snapshot" ? pinPriceEvidence : action === "diff" ? pinDiff : checkPagePins;
@@ -251,7 +251,7 @@ export async function main(argv = process.argv.slice(2)) {
   Use fetchdelta read weather to read the saved forecast offline.
   prepare <action> [same arguments as inspect] (unpaid, checked MCP tool, arguments and amount)
   pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>] [--recoverable]
-  --recoverable requires a private receipt; GPU, weather, market, pinned resolve or pricing-snapshot on FetchDelta Base.
+  --recoverable requires a private receipt; GPU, weather, market, pinned resolve, pricing-snapshot or page-watch-30d on FetchDelta Base.
   Pages: distinct direct public HTTPS URLs without query strings. Keeps private URLs locally and an encrypted seller copy.
   If interrupted, use fetchdelta recover --receipt <pending-file> --out <new-file>. Do not repurchase.
   poll <receipt-file>

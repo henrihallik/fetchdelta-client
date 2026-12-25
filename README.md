@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.55.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.56.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.55.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.56.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.55.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.56.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.55.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.56.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1340,13 +1340,15 @@ To stop a changed request **before** signing, pass the approved `requestSha256` 
 
 ### Recover an interrupted delivery
 
-Optional for the **HTTP or direct MCP client on FetchDelta Base** only: `gpu-history`, `gpu-prices`, `gpu-series`, `weather`, `x402-scout`, `x402-market`, pinned `resolve` and `pricing-snapshot`. Before an authorized purchase, append `--receipt <new-file> --recoverable` to `pay` (last), or pass `receiptPath` and `recoverable: true` to `payForRequest` or `payMcp`. This authorizes saving request arguments (including locations and URLs if used), preview checksums and a fresh 256-bit bearer key in the pending file, and temporarily caching an encrypted copy of the exact result and settlement receipt on the seller. Protect this file like a credential. Never put it in model context, logs, source control or an issue.
+Optional for the **HTTP or direct MCP client on FetchDelta Base** only: `gpu-history`, `gpu-prices`, `gpu-series`, `weather`, `x402-scout`, `x402-market`, pinned `resolve`, `pricing-snapshot` and `page-watch-30d`. Before an authorized purchase, append `--receipt <new-file> --recoverable` to `pay` (last), or pass `receiptPath` and `recoverable: true` to `payForRequest` or `payMcp`. This authorizes saving request arguments (including locations and URLs if used), preview checksums and a fresh 256-bit bearer key in the pending file, and temporarily caching an encrypted copy of the exact result and settlement receipt on the seller. Protect this file like a credential. Never put it in model context, logs, source control or an issue.
 
 For pages, use distinct, direct public HTTPS URLs without a query string, fragment, credentials or nonstandard port. Never use private links or secrets. Require a 200 preview at the requested URL.
 
 - `resolve`: pass at least one approved preview pin, for example the `--markdown-sha256` from [check page](#check-for-changed-markdown). Source attachments require both `--source-sha256` and `--include-source`.
-- `pricing-snapshot`: keep the ordered URLs from [check prices](#check-for-changed-price-evidence). The client pins one evidence digest per page. For either purchase, pass the independently approved `--request-sha256` from prepare before the receipt flags.
-- Not supported for `diff`, `page-watch-30d` or `data-qa`. Do not remove the recovery flag and retry an uncertain payment.
+- `pricing-snapshot`: keep the ordered URLs from [check prices](#check-for-changed-price-evidence). The client pins one evidence digest per page.
+- `page-watch-30d`: preview each page first. Keep the ordered URLs and, for product watches, the `--product-sha256` list. Recovery returns the original activation and bearer token, not a new scan. Keep both files private. If the receipt says `pending` (HTTP 202), **poll immediately** with `npx --no-install fetchdelta poll recovered.json`. The activation hold expires 15 minutes after reservation. The recovery window does not extend it.
+- For each purchase, pass the independently approved `--request-sha256` from prepare before the receipt flags.
+- Not supported for `diff` or `data-qa`. Do not remove the recovery flag and retry an uncertain payment.
 
 After an interruption or a recorded delivery error, use the same private file and the HTTP recovery command for **either transport**, never another pay command:
 
@@ -1359,7 +1361,7 @@ npx --no-install fetchdelta audit delivery --receipt recovered.json
 
 With this option, `recoveryStatus` in a returned receipt is `saved-v1` or `unconfirmed`, a storage acknowledgement separate from settlement and not part of the signed body. A completed delivery replaces the pending checkpoint and drops the key. Recovery is best effort for up to **24 hours from the server saving the receipt**. The client stops before signing if the offer lacks support. The seller reserves space before attempting settlement. Failed reservations do not initiate settlement. A failure during or after settlement can still leave an uncertain payment without a saved result. A missing record is **not proof of nonpayment**. Keep the original file and use [reconcile](#if-the-connection-drops). Expired records cannot be read; encrypted data is purged on later reservations.
 
-For HTTP wallet implementers: use the preview-pinned GET with `X-FetchDelta-Recovery: v1` on both the quote and the signed purchase. Require that header on the 402 before signing. Send `Authorization: Bearer fd1_<64 lowercase hex>` **only** on the signed request and on a separate `GET https://fetchdelta.com/api/purchases/recover` with no other credentials, query, payment proof or recovery header. Disable redirects. Never reuse a key. The 200 recovery result returns the original JSON, `Payment-Response` and `X-FetchDelta-Receipt`, with `X-FetchDelta-Recovery: recovered-v1`. The signed `attemptSha256` is SHA-256 of UTF-8 `network:lowercaseFrom:lowercaseNonce` (including both 0x prefixes). This is a seller-specific read capability, not a standard x402 extension or a guarantee of chain finality.
+For HTTP wallet implementers: use the exact GET reviewed after preview with `X-FetchDelta-Recovery: v1` on both the quote and the signed purchase. Require that header on the 402 before signing. Send `Authorization: Bearer fd1_<64 lowercase hex>` **only** on the signed request and on a separate `GET https://fetchdelta.com/api/purchases/recover` with no other credentials, query, payment proof or recovery header. Disable redirects. Never reuse a key. A successful read (200, or 202 for a pending watch) returns the original JSON, `Payment-Response` and `X-FetchDelta-Receipt`, with `X-FetchDelta-Recovery: recovered-v1`. The signed `attemptSha256` is SHA-256 of UTF-8 `network:lowercaseFrom:lowercaseNonce` (including both 0x prefixes). This is a seller-specific read capability, not a standard x402 extension or a guarantee of chain finality.
 
 ## JavaScript
 
