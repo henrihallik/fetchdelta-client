@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.56.0";
+export const CLIENT_VERSION = "0.57.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -96,7 +96,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     return endpoint;
   }
   if (action === "weather") {
-    const allowed = ["city", "country", "lat", "lon", "station", "timezone", "localHours", "maxPrecipPct", "maxWindKph", "minTempC", "maxTempC", "durationHours", "eventStart", "requireWindow", "requireObservation", "edition"];
+    const allowed = ["city", "country", "lat", "lon", "station", "days", "timezone", "localHours", "maxPrecipPct", "maxWindKph", "minTempC", "maxTempC", "durationHours", "eventStart", "requireWindow", "requireObservation", "edition"];
     if (!Array.isArray(urls) || urls.length % 2) throw new Error("Weather requires named options.");
     const q = endpoint.searchParams;
     for (let i = 0; i < urls.length; i += 2) {
@@ -112,6 +112,9 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     if (q.has("lat") !== q.has("lon") || Number(q.has("city")) + Number(q.has("lat")) + Number(q.has("station")) !== 1 ||
         (q.has("country") && !q.has("city"))) {
       throw new Error("Use --city [--country], --lat with --lon, or --station.");
+    }
+    if (q.has("days") && (!/^[1-7]$/.test(q.get("days")) || q.has("eventStart") || q.has("requireWindow"))) {
+      throw new Error("Use --days 1-7 for daily summaries only, without --eventStart or --requireWindow.");
     }
     if (q.has("localHours") && (!validLocalHours(q.get("localHours")) || (!q.has("city") && !q.has("timezone")))) {
       throw new Error("Use --localHours HH:MM-HH:MM with a city or explicit --timezone.");
@@ -2311,6 +2314,7 @@ function observationMatches(data, endpoint, preview) {
 
 function forecastLimitsMatch(data, endpoint) {
   const q = endpoint.searchParams;
+  if (data?.dailyCount !== (q.has("days") ? Number(q.get("days")) : undefined)) return false;
   if (data?.limits?.localHours !== (q.get("localHours") ?? undefined) ||
       (q.has("localHours") && (!validLocalHours(q.get("localHours")) || (!q.has("city") && !q.has("timezone"))))) return false;
   const defaults = { durationHours: 2, maxPrecipPct: 25, maxWindKph: 20, minTempC: null, maxTempC: null };
@@ -2331,17 +2335,30 @@ function forecastLimitsMatch(data, endpoint) {
     e.coveredFrom === new Date(from).toISOString() && e.coveredUntil === new Date(until).toISOString();
 }
 
-function forecastSpanMatches(data) {
-  const start = Date.parse(data?.forecastStart);
-  const date = Date.parse(data?.firstDate + "T00:00:00Z");
-  return Number.isFinite(start) && start % 3600000 === 0 && data.currentHour?.end === data.forecastStart &&
-    Date.parse(data.forecastEnd) === start + 48 * 3600000 &&
-    Number.isFinite(date) && new Date(date).toISOString().slice(0, 10) === data.firstDate &&
-    new Date(date + 6 * 86400000).toISOString().slice(0, 10) === data.lastDate &&
-    Number.isInteger(data.remainingHoursToday) && data.remainingHoursToday >= 0 && data.remainingHoursToday <= 25;
+function dailySpanMatches(data, start, firstDate) {
+  const count = data.dailyCount;
+  if (!Number.isInteger(count) || count < 1 || count > 7 || !validDailyZone(data.dailyTimezone) ||
+      utcDay(data.lastDate) !== firstDate + (count - 1) * 86400000) return false;
+  // Group by the local date of each UTC hour's start, including DST and
+  // fractional offsets. The first and last hours must bound complete dates.
+  const date = new Intl.DateTimeFormat("sv-SE", { timeZone: data.dailyTimezone, calendar: "iso8601", numberingSystem: "latn" });
+  const hour = 3600000;
+  const from = start + data.remainingHoursToday * hour;
+  const end = Date.parse(data.forecastEnd);
+  return end > from && end % hour === 0 && date.format(from) === data.firstDate &&
+    date.format(from - hour) !== data.firstDate && date.format(end - hour) === data.lastDate && date.format(end) !== data.lastDate;
 }
 
-function checkedForecastCoverage({ fieldCoverage, event, firstDate, lastDate, todayDate, remainingHoursToday }) {
+function forecastSpanMatches(data) {
+  const start = Date.parse(data?.forecastStart);
+  const date = utcDay(data?.firstDate);
+  return Number.isFinite(start) && start % 3600000 === 0 && data.currentHour?.end === data.forecastStart &&
+    Number.isFinite(date) && Number.isInteger(data.remainingHoursToday) && data.remainingHoursToday >= 0 && data.remainingHoursToday <= 25 &&
+    (data.dailyCount !== undefined ? dailySpanMatches(data, start, date) :
+      Date.parse(data.forecastEnd) === start + 48 * 3600000 && utcDay(data.lastDate) === date + 6 * 86400000);
+}
+
+function checkedForecastCoverage({ fieldCoverage, event, firstDate, lastDate, todayDate, remainingHoursToday, dailyCount }) {
   if (fieldCoverage === undefined) return; // Older servers make no field-level promise.
   const counts = (fields, hours) => {
     const entries = ["tempC", "windKph", "precipPct", "dewPointC", "humidityPct", "pressureHpa",
@@ -2357,15 +2374,16 @@ function checkedForecastCoverage({ fieldCoverage, event, firstDate, lastDate, to
   };
   const dates = field => {
     const values = fieldCoverage?.daily?.[field];
-    const start = remainingHoursToday ? todayDate : firstDate;
+    const start = !dailyCount && remainingHoursToday ? todayDate : firstDate;
     if (!Array.isArray(values) || values.length > 8 || !values.every((date, i) =>
       typeof date === "string" && Number.isFinite(utcDay(date)) && date >= start && date <= lastDate &&
       (!i || date > values[i - 1]))) throw new Error("Invalid daily forecast coverage.");
     return values;
   };
   if (!event && fieldCoverage?.eventHourly !== undefined) throw new Error("Unexpected event coverage.");
+  if (dailyCount && fieldCoverage?.hourly !== undefined) throw new Error("Unexpected hourly coverage.");
   return {
-    hourly: counts(fieldCoverage?.hourly, 48),
+    ...(!dailyCount && { hourly: counts(fieldCoverage?.hourly, 48) }),
     daily: { totalPrecipMm: dates("totalPrecipMm"), maxGustKph: dates("maxGustKph") },
     ...(event && { eventHourly: counts(fieldCoverage.eventHourly, event.hours) }),
   };
@@ -2382,11 +2400,14 @@ export function checkWeatherPreview(preview, endpoint) {
   if (endpoint?.searchParams.get("requireWindow") === "1" && !(preview?.event?.matches ?? preview?.windowCount)) {
     throw new Error("No matching weather window. No payment attempted.");
   }
+  const compact = preview?.dailyCount !== undefined;
   if (!preview?.station?.id || !Number.isFinite(preview.station.distanceKm) || preview.station.distanceKm > 50 ||
-      !Number.isFinite(preview.currentHour?.tempC) || preview.offer?.hours !== 48 || preview.offer?.days !== 7 ||
-      !Number.isSafeInteger(preview.windowCount) || preview.windowCount < 0 || !isHash(preview.edition) ||
+      !Number.isFinite(preview.currentHour?.tempC) || preview.offer?.hours !== (compact ? 0 : 48) ||
+      preview.offer?.days !== (compact ? preview.dailyCount : 7) || !isHash(preview.edition) ||
+      (compact ? preview.windowCount !== undefined || preview.event !== undefined :
+        !Number.isSafeInteger(preview.windowCount) || preview.windowCount < 0) ||
       !forecastSpanMatches(preview) || Date.parse(preview.todayDate + "T00:00:00Z") !== Date.parse(preview.firstDate) - 86400000) {
-    throw new Error("No usable 48-hour weather forecast.");
+    throw new Error(compact ? "No usable daily forecast." : "No usable 48-hour weather forecast.");
   }
   const fieldCoverage = checkedForecastCoverage(preview);
   if (!endpoint) return;
@@ -2413,6 +2434,23 @@ export function checkWeatherPreview(preview, endpoint) {
 export function verifyWeather(body, expected) {
   if (!isHash(expected) || body?.edition !== expected) return false;
   const { edition, ...data } = body;
+  if (data.dailyCount !== undefined) {
+    if (!forecastSpanMatches(data) || !Array.isArray(data.daily) || data.daily.length !== data.dailyCount ||
+        ["windowCount", "windows", "hourly", "event", "remainingToday"].some(k => Object.hasOwn(data, k))) return false;
+    const date = new Intl.DateTimeFormat("sv-SE", { timeZone: data.dailyTimezone, calendar: "iso8601", numberingSystem: "latn" });
+    const hour = 3600000;
+    let start = Date.parse(data.forecastStart) + data.remainingHoursToday * hour;
+    for (const [i, day] of data.daily.entries()) {
+      const end = Date.parse(day?.end);
+      if (!Number.isSafeInteger(day?.hours) || day.hours < 1 || day.hours > 25 ||
+          Date.parse(day.start) !== start || end !== start + day.hours * hour ||
+          utcDay(day.date) !== utcDay(data.firstDate) + i * 86400000 ||
+          date.format(start) !== day.date || date.format(end - hour) !== day.date ||
+          ![day.minTempC, day.maxTempC, day.maxWindKph, day.maxHourlyPrecipPct].every(Number.isFinite)) return false;
+      start = end;
+    }
+    return start === Date.parse(data.forecastEnd) && sha256(JSON.stringify(data)) === edition;
+  }
   const limits = data.limits;
   const allowed = limits?.localHours === undefined ? () => true : localHourCheck(limits.localHours, data.dailyTimezone);
   if (!allowed) return false;
@@ -2480,6 +2518,7 @@ export function readWeather(receipt, { expectedRequestSha256, trustedKey, hours,
   }
   const hourly = hours !== undefined;
   const rows = hourly ? body.hourly : body.daily;
+  if (!rows) throw Error("The saved daily forecast does not include hourly data.");
   const count = hourly ? hours : days;
   const start = offset === undefined ? 0 : offset;
   if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(count) || count < 1 ||
@@ -2606,10 +2645,14 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
       (resource !== expected.href && resource !== new URL(expected.pathname, expected.origin).href)) {
     throw new Error("Payment resource does not match the requested API operation.");
   }
-  if (expected.pathname === "/api/diff" || expected.searchParams.has("productSha256") || expected.searchParams.has("evidence") ||
+  const daily = expected.pathname === PRODUCTS.weather.path && expected.searchParams.has("days");
+  if (daily || expected.pathname === "/api/diff" || expected.searchParams.has("productSha256") || expected.searchParams.has("evidence") ||
       expected.searchParams.has("markdownSha256") || expected.searchParams.has("tableSha256") || expected.searchParams.has("maxResultBytes")) {
     const schema = mcp ? input?.inputSchema :
       paymentRequired.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams;
+    if (daily && !schema?.properties?.days) {
+      throw new Error("Quote does not advertise daily forecasts. No payment attempted.");
+    }
     if (expected.searchParams.has("maxResultBytes") && schema?.properties?.maxResultBytes?.type !== "integer") {
       throw new Error("Quote does not advertise maxResultBytes. No payment attempted.");
     }
@@ -3419,7 +3462,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
-  preview|inspect|pay weather --city <name> [--country GB] [--localHours 08:00-17:00] [--eventStart <ISO-minute-with-Z-or-offset>] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--requireObservation 1]
+  preview|inspect|pay weather --city <name> [--country GB] [--days 1-7 (daily only)] [--localHours 08:00-17:00] [--eventStart <ISO-minute-with-Z-or-offset>] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--requireObservation 1]
   For multiple matches use a covered place.choices previewPath. US cities: --city "City, ST" --country US.
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --timezone Europe/Tallinn --minTempC 10 --maxTempC 25 --requireWindow 1 --edition <hash>
   inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]
