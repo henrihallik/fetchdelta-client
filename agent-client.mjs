@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.61.0";
+export const CLIENT_VERSION = "0.62.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -2700,6 +2700,17 @@ export function paymentPolicy(maxUsdc, network = "eip155:8453") {
   });
 }
 
+// Inspect only FetchDelta's wire types and literal choices. Never compile patterns
+// or follow references from a seller's schema. MCP numeric options also accept strings.
+function advertisesOption(field, type, value) {
+  const allows = part => part && typeof part === "object" &&
+    (!Object.hasOwn(part, "const") || part.const === value) &&
+    (!Object.hasOwn(part, "enum") || (Array.isArray(part.enum) && part.enum.includes(value)));
+  if (!allows(field) || (field.type !== undefined && field.type !== type)) return false;
+  if (field.anyOf === undefined) return field.type === type;
+  return Array.isArray(field.anyOf) && field.anyOf.some(part => part?.type === type && allows(part));
+}
+
 export function checkPaymentResource(expected, paymentRequired, mcp = false) {
   const resource = paymentRequired.resource?.url;
   const input = paymentRequired.extensions?.bazaar?.info?.input;
@@ -2713,29 +2724,19 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
       (resource !== expected.href && resource !== new URL(expected.pathname, expected.origin).href)) {
     throw new Error("Payment resource does not match the requested API operation.");
   }
-  const daily = expected.pathname === PRODUCTS.weather.path && expected.searchParams.has("days");
-  if (daily || expected.pathname === "/api/diff" || expected.searchParams.has("productSha256") || expected.searchParams.has("evidence") ||
-      expected.searchParams.has("markdownSha256") || expected.searchParams.has("tableSha256") || expected.searchParams.has("publicationSha256") ||
-      expected.searchParams.has("maxResultBytes")) {
-    const schema = mcp ? input?.inputSchema :
-      paymentRequired.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams;
-    if (daily && !schema?.properties?.days) {
-      throw new Error("Quote does not advertise daily forecasts. No payment attempted.");
-    }
-    if (expected.searchParams.has("maxResultBytes") && schema?.properties?.maxResultBytes?.type !== "integer") {
-      throw new Error("Quote does not advertise maxResultBytes. No payment attempted.");
-    }
-    if (expected.searchParams.has("evidence") && schema?.properties?.evidence?.type !== "string") {
-      throw new Error("Quote does not advertise pricing evidence checks. No payment attempted.");
-    }
-    if (expected.searchParams.has("productSha256") && schema?.properties?.productSha256?.type !== "string") {
-      throw new Error("Quote does not advertise product offer checks. No payment attempted.");
-    }
-    for (const key of ["sinceSha256", "markdownSha256", "tableSha256", "publicationSha256"]) {
-      if (expected.searchParams.has(key) && schema?.properties?.[key]?.type !== "string") {
-        throw new Error("Quote does not advertise the required change checks. No payment attempted.");
-      }
-    }
+  const schema = mcp ? input?.inputSchema :
+    paymentRequired.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams;
+  const pages = PRODUCTS[expected.pathname.slice(5)]?.maxUrls > 0;
+  for (const [key, raw] of expected.searchParams) {
+    // Targets are checked separately. Only page routes accept these two link markers.
+    if (pages && (key === "url" || key === "previewJourney" || key === "cta")) continue;
+    const type = key === "maxResultBytes" ? "integer" : mcp && key === "includeSource" ? "boolean" : "string";
+    const value = type === "integer" ? Number(raw) : type === "boolean" ? raw === "1" : raw;
+    if (advertisesOption(schema?.properties?.[key], type, value)) continue;
+    const reason = key === "days" ? "daily forecasts" : key === "maxResultBytes" ? key :
+      key === "evidence" ? "pricing evidence checks" : key === "productSha256" ? "product offer checks" :
+      key.endsWith("Sha256") ? "the required change checks" : "a requested option";
+    throw new Error("Quote does not advertise " + reason + ". No payment attempted.");
   }
 }
 

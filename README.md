@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.61.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.62.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.61.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.62.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.61.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.62.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.61.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.62.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -660,7 +660,13 @@ npx --no-install fetchdelta preview "$url"
 npx --no-install fetchdelta prepare resolve "$url" --company-sha256 "$digest"
 ```
 
-If `companyPreview` is missing, **stop**. Never substitute a plain page
+Starting from a domain only? Preview its HTTPS root. If `companyRetry`
+appears after a redirect, review `companyRetry.url` and preview that URL
+once for free. Use only a **direct** preview and its URL for preparation.
+Stop on another redirect. For HTTP use `companyRetry.previewPath`; for MCP
+call `preview_page` with `companyRetry.previewArguments`.
+
+If the direct preview lacks `companyPreview`, **stop**. Never substitute a plain page
 purchase for a missing profile. The preview lists field names, not values.
 The website's own Schema.org Organization or Corporation markup must give
 a matching URL, a name and at least one of `legalName`, `foundingDate`,
@@ -1629,6 +1635,7 @@ The [unfiltered-by-curation search](https://api.cdp.coinbase.com/platform/v2/x40
 - `API_BASE_URL` defaults to `https://fetchdelta.com`. Only HTTPS is allowed, except local HTTP testing.
 - `PAYMENT_NETWORK` defaults to Base mainnet, `eip155:8453`; Base Sepolia `eip155:84532` is supported for isolated tests.
 - Both clients check the quoted operation before signing. On Base mainnet the recipient is pinned to `0x788aa4a08da3025c5b5a68be80752ca244e73158`, even when changing `API_BASE_URL`. Independently verify the recipient against your approved policy. Testnet recipients are not pinned.
+- A directory may list older parameters. Before preparing or signing, both clients check that the live 402 quote declares the requested options, including edition, regional GPU filters, required weather observations and page pins. Missing or incompatible fields stop the purchase. Do not retry by dropping a required option.
 - `MAX_PAYMENT_USDC` is a decimal string with at most six fractional digits. Other networks, tokens, and over-budget offers are rejected. Redirects are not followed.
 
 Full API: [OpenAPI](https://fetchdelta.com/openapi.json), [agent skill](https://fetchdelta.com/skill.md), [manifest](https://fetchdelta.com/manifest).
