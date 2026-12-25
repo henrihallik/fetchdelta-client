@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.59.0";
+export const CLIENT_VERSION = "0.60.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -503,6 +503,24 @@ export async function checkSellerQuote(host, input, fetchImpl = fetch, options) 
     note: "Listed Base USDC payout only. Not identity, delivery, price approval or verified purchases. No payment made.",
     sources: ["x402-list.com (CC BY 4.0, filtered by FetchDelta)", "ACHIVX Stablecoin Scanner (stablescan.achivx.com)"],
   };
+}
+
+export function gpuPreviewEndpoint(baseUrl, args = []) {
+  const index = args.findIndex((key, i) => i % 2 === 0 && key === "--budgetUsd");
+  const fixed = index < 0 ? args : [...args.slice(0, index), ...args.slice(index + 2)];
+  const endpoint = buildEndpoint(baseUrl, "gpu-prices", fixed);
+  endpoint.pathname = "/api/gpu-prices/preview";
+  if (index >= 0) {
+    const q = endpoint.searchParams;
+    const amount = args[index + 1];
+    if (!/^(?:0[.](?:0[1-9]|[1-9][0-9]?)|[1-9][0-9]{0,8}(?:[.][0-9]{1,2})?)$/.test(amount) ||
+        !q.has("model") || q.get("model").toLowerCase() === "any" || !q.has("hours") ||
+        q.has("gpus") || q.has("requireDaily") || q.get("market") === "both") {
+      throw new Error("Use --budgetUsd 0.01-999999999.99 with a specific GPU model, hours and one market, without gpus or requireDaily.");
+    }
+    q.set("budgetUsd", amount);
+  }
+  return endpoint;
 }
 
 export async function previewGpu(endpoint, fetchImpl = fetch) {
@@ -2687,7 +2705,7 @@ function purchaseProduct(endpoint) {
   const product = PRODUCTS[action];
   if (!Object.hasOwn(PRODUCTS, action) || product.path !== endpoint.pathname) throw new Error("Unknown paid operation.");
   if (product.maxUrls) pageTargets(action, endpoint.searchParams.getAll("url"));
-  if (action === "weather") {
+  if (action === "weather" || action.startsWith("gpu-")) {
     buildEndpoint(endpoint.origin, action, [...endpoint.searchParams].flatMap(([key, value]) => ["--" + key, value]));
   }
   return product;
@@ -3466,6 +3484,7 @@ export async function main(argv = process.argv.slice(2)) {
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market on_demand|spot|both] [--minVram 80] [--placement single_node] [--area eu|us]
   preview gpu --model h100 --requireDaily 1|YYYY-MM-DD|YYYY-MM-DD..YYYY-MM-DD
   audit gpu [same options, or --receipt <gpu-prices-receipt>] (read-only)
+  preview gpu --model h100 --hours 24 --budgetUsd 500 (free sizing only, no --gpus)
   audit pricing-snapshot --receipt <file> (offline)
   compare pricing-snapshot --receipt <file> (offline)
   audit tables --receipt <pinned-resolve-receipt> (offline)
@@ -3483,7 +3502,7 @@ export async function main(argv = process.argv.slice(2)) {
     observationSha256 covers the compact signed JWS, with no trailing newline. No timestamp request is sent.
   inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash> | --product-sha256 <hash>] [--receipt <file>]
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
-  inspect|pay gpu-prices [same options] [--edition <hash>]
+  inspect|pay gpu-prices [fixed-count options only] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
@@ -3803,7 +3822,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
         return;
       }
       if (action === "gpu") {
-        console.log(JSON.stringify(await previewGpu(buildEndpoint(baseUrl, "gpu-prices", args)), null, 2));
+        console.log(JSON.stringify(await previewGpu(gpuPreviewEndpoint(baseUrl, args)), null, 2));
         return;
       }
       if (action === "weather") {

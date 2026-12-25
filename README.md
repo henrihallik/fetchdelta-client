@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.59.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.60.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.59.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.60.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.59.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.60.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.59.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.60.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1034,6 +1034,28 @@ curl -fsS https://fetchdelta.com/a2a -H 'Content-Type: application/json' -H 'A2A
 The [free sample](https://fetchdelta.com/api/gpu-prices/preview) includes one rate when available, provider count, model IDs, dated sources, a weekly benchmark where supported, coverage, edition and archive metadata. Check dates before purchase. These reports do not rent GPUs or confirm capacity.
 
 Use an exact rental ID from `models` (such as `h100-sxm`) or pass a weekly ID from `archive.models` unchanged (such as `nvidia-h100`). A weekly ID matches a rental family only if both exist in this edition. Never strip the vendor or substitute a different variant when `comparisonAvailable` is false. Use the same ID and options for the preview and purchase. United Compute listings with conflicting memory sizes are not ranked; `coverage.excludedVramConflicts`, when present, counts these exclusions across the edition.
+
+### How many GPUs fit a rental budget?
+
+For example, find the maximum number of concurrent H100 GPUs for a
+24-hour job with a $500 rental budget. Both commands are free:
+
+```sh
+npx --no-install fetchdelta preview gpu --model h100 --hours 24 --budgetUsd 500
+npx --no-install fetchdelta-mcp preview gpu --model h100 --hours 24 --budgetUsd 500
+```
+
+In `budgetEstimates`, `minProviders: 1` uses the lowest price and
+`minProviders: 2` requires two different providers that can **each**
+fit the whole job under the budget. The second row's `totalUsd` is the
+second provider's cost, not a combined charge. Counts are capped at
+1,024 and use whole billing units. An empty list means no match.
+
+Use one market and omit `--gpus` and `--requireDaily`. For a fixed
+count, follow the returned `previewPath` or MCP `previewArguments`,
+or replace `--budgetUsd 500` with `--gpus <count> --edition <hash>`.
+The rental budget is not a USDC payment limit. It is rejected by
+inspect, prepare and pay.
 
 ### Check the billing unit
 

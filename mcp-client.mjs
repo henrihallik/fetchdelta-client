@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import {
   buildEndpoint, checkGpuPreview, checkMarketPreview, checkPaymentResource, checkPagePins, checkWeatherPreview, checkWatchPoll,
   CLIENT_VERSION, checkRequestPin, checkSellerHost, createBuyer, finishPurchase, marketPreviewArgs, marketPreviewWait, pinPriceEvidence,
-  checkRecoveryOptions, checkRecoveryPreview, newRecovery, purchaseSummary,
+  checkRecoveryOptions, checkRecoveryPreview, gpuPreviewEndpoint, newRecovery, purchaseSummary,
   pagePreviewArgs, pinDiff, pinQa, prices, purchaseArgs, qaRequest, quoteChecker, readQaRecord, reserveReceipt, unpackGpu,
 } from "./agent-client.mjs";
 
@@ -231,7 +231,8 @@ export async function main(argv = process.argv.slice(2)) {
   preview|inspect|pay data-qa (--record <file> | --records <file> --pick <recordSha256>) [--edition <hash>] [--receipt <file> for pay]
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node] [--area eu|us]
   preview gpu --model h100 --requireDaily 1|YYYY-MM-DD|YYYY-MM-DD..YYYY-MM-DD
-  inspect|pay gpu-prices [same options] [--edition <hash>]
+  preview gpu --model h100 --hours 24 --budgetUsd 500 (free sizing only, no --gpus)
+  inspect|pay gpu-prices [fixed-count options only] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
@@ -276,7 +277,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
     } else if (mode === "preview" && action === "data-qa") {
       result = await client.callTool({ name: "preview_data_qa", arguments: await readQaRecord(args) });
     } else if (mode === "preview" && action === "gpu") {
-      result = await client.callTool({ name: "preview_gpu", arguments: callParams(baseUrl, "gpu-prices", args).arguments });
+      result = await client.callTool({ name: "preview_gpu", arguments: Object.fromEntries(gpuPreviewEndpoint(baseUrl, args).searchParams) });
     } else if (mode === "preview" && action === "weather") {
       result = await client.callTool({ name: "preview_weather", arguments: callParams(baseUrl, action, args).arguments });
     } else if (mode === "preview" && action === "market") {
