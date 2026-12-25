@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.58.0";
+export const CLIENT_VERSION = "0.59.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -268,7 +268,7 @@ export async function discoverServices(baseUrl = "https://fetchdelta.com", fetch
   } catch (error) {
     catalog = { ...catalog, status: "unavailable", error: error.message };
   }
-  const products = [], postProducts = [];
+  const products = [], postProducts = [], previewOnly = [];
   for (const [name, product] of Object.entries(PRODUCTS)) {
     const endpoint = new URL(product.path, base).href;
     const method = product.method || "GET";
@@ -278,12 +278,21 @@ export async function discoverServices(baseUrl = "https://fetchdelta.com", fetch
     if (!entry) throw new Error(`The API manifest is missing the expected ${name} endpoint.`);
     const usdc = typeof entry.price === "string" && entry.price.startsWith("$") ? entry.price.slice(1) : "";
     if (!catalogPrice.test(usdc)) throw new Error("Invalid manifest price for " + name + ".");
-    if (cap !== null && paymentUnits(usdc) > cap) continue;
+    const sample = discoveryPreview(base, name, method, entry.freeExample);
+    if (cap !== null && paymentUnits(usdc) > cap) {
+      // Several products share one free page check. List the request just once.
+      if (sample.freeExample) {
+        const shared = previewOnly.find(row => method === "GET" && row.freeExample.url === sample.freeExample.url);
+        if (shared) shared.forProducts.push(name);
+        else previewOnly.push({ forProducts: [name], freeExample: sample.freeExample });
+      }
+      continue;
+    }
     const indexed = resources.find((item) => item.resource === endpoint && item.type === "http");
     const output = method === "POST" ? postProducts : products;
     output.push({
       name, method, url: endpoint, price: entry.price, usdc,
-      ...discoveryPreview(base, name, method, entry.freeExample),
+      ...sample,
       ...(method === "POST" ? { unit: "record" } : { maxUrls: product.maxUrls }),
       listedInBazaar: indexed ? true : catalog.status === "available" ? false : null,
       catalogUpdatedAt: indexed?.lastUpdated || null,
@@ -291,6 +300,7 @@ export async function discoverServices(baseUrl = "https://fetchdelta.com", fetch
   }
   return {
     api: base.origin, catalog, products, postProducts, ...(cap !== null && { maxUsdc }),
+    ...(previewOnly.length && { previewOnly }),
     note: "Examples only, no payment or authorization headers. Listing and price filters do not guarantee availability or authorize spending. Check a live quote before paying.",
   };
 }
@@ -3429,7 +3439,7 @@ export async function main(argv = process.argv.slice(2)) {
     const [mode, action, ...args] = argv;
     if (!mode || mode === "--help" || mode === "-h") {
       console.log(`FetchDelta client ${CLIENT_VERSION} (Node.js 22+)
-  discover [--max-usdc <amount>] (local price filter, no payment)
+  discover [--max-usdc <amount>] (local price filter; 0 for previewOnly examples, no payment)
   preview <url> [--include-source]
   check page <url> [--receipt <previous-resolve-file>] (unpaid, quote only for initial or changed Markdown)
   check prices <url> [url...] [--receipt <previous-pricing-file>] (unpaid, compares price evidence)

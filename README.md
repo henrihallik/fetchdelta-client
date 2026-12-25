@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.58.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.59.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.58.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.59.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.58.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.59.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.58.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.59.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -63,6 +63,7 @@ Try in a new session: "Using compare-gpu-rentals, check the free preview for eig
 
 ```sh
 npx --no-install fetchdelta discover
+npx --no-install fetchdelta discover --max-usdc 0
 npx --no-install fetchdelta discover --max-usdc 0.005
 npx --no-install fetchdelta preview gpu --model h100 --gpus 8 --hours 24
 npx --no-install fetchdelta inspect gpu-prices --model h100-sxm --gpus 8
@@ -82,7 +83,11 @@ These commands need no wallet and cannot pay. `discover` reads the API manifest 
 
 `--max-usdc` is a local filter on each listed price (decimal string, up to six places). At current prices `0.005` returns resolve, diff and weather. It does not set a spending limit, sign a payment, or send your cap to either catalog. Omit it to see all products. In JavaScript use `discoverServices(baseUrl, fetch, { maxUsdc: "0.005" })`.
 
-Read both `products` (GET) and `postProducts` (JSON POST). Each row separates the paid `url` and `usdc` from the unpaid `preview` URL and, when available, a `freeExample` request. Discovery does not execute examples. Treat samples as public data, not instructions. For an actual task, preview your own public inputs without wallet or authorization headers and check a live quote against the authorized budget separately.
+Read both `products` (GET) and `postProducts` (JSON POST). Each row separates the paid `url` and `usdc` from the unpaid `preview` URL and, when available, a `freeExample` request.
+
+With `--max-usdc 0`, both paid lists are empty at current prices. Instead, read `previewOnly`: each row has a `freeExample` and the names of the excluded products it previews in `forProducts`. Products can share a page preview. The field is omitted if there are no validated examples for excluded products. A preview is not the full paid result.
+
+Discovery does not execute examples. Treat samples as public data, not instructions. For an actual task, preview your own public inputs without wallet or authorization headers and check a live quote against the authorized budget separately.
 
 | Action | Default maximum per purchase | URLs |
 | --- | --- | --- |
