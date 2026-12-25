@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.57.0";
+export const CLIENT_VERSION = "0.58.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -3348,10 +3348,14 @@ export async function payForRequest(endpoint, {
   }
 }
 
+function recoveryError(code, reason) {
+  return Object.assign(new Error(reason + " Keep the pending file. Do not repurchase."), { code });
+}
+
 // Recovery reads one confirmed result, never a quote. Ignore API_BASE_URL,
 // wallet configuration and any destinations supplied by the pending file.
 export async function recoverPurchase(path, output, fetchImpl = fetch) {
-  const invalid = () => { throw Error("Expected a private pending recovery file. Do not repurchase."); };
+  const invalid = () => { throw recoveryError("RECOVERY_INPUT", "Expected a private pending recovery file."); };
   let pending;
   try { pending = JSON.parse(await readBoundedFile(path, checkpointLimit, "Invalid checkpoint.")); }
   catch { invalid(); }
@@ -3369,26 +3373,37 @@ export async function recoverPurchase(path, output, fetchImpl = fetch) {
       !validRecordedPayment(PRODUCTS[action], { network: auth.network, amount: auth.value, asset: auth.asset, payTo: auth.to }) ||
       (["gpu-prices", "gpu-series"].includes(action) || action === "x402-scout" && !endpoint.searchParams.has("service")
         ? !isHash(recovery.expectedComparison) : recovery.expectedComparison !== undefined)) invalid();
-  let receipt;
+  let receipt, response;
   try {
-    const response = await fetchImpl(recoveryOrigin + "/api/purchases/recover", {
+    response = await fetchImpl(recoveryOrigin + "/api/purchases/recover", {
       method: "GET", headers: { accept: "application/json", authorization: "Bearer fd1_" + recovery.key },
       redirect: "error", cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(30000),
     });
     if (!(response.status === 200 || response.status === 202 && action === "page-watch-30d") ||
-        response.headers.get(recoveryHeader) !== "recovered-v1") throw Error();
+        response.headers.get(recoveryHeader) !== "recovered-v1") {
+      await response.body?.cancel();
+      throw Error();
+    }
+  } catch {
+    throw recoveryError("RECOVERY_UNAVAILABLE", "No verified recovery available. No delivery check ran. Outcome uncertain.");
+  }
+  try {
     receipt = { status: response.status, payment: decodeHeader(response.headers.get("Payment-Response")),
       body: await response.json(), deliveryJws: response.headers.get("X-FetchDelta-Receipt") };
     if (damaged && receipt.payment?.transaction?.toLowerCase() !== pending.payment.transaction.toLowerCase()) throw Error();
     await finishPurchase(endpoint, receipt, null, undefined, recovery.expectedComparison, undefined, auth);
   } catch {
-    throw Error("No verified recovery available. Keep the pending file. Outcome uncertain; do not repurchase.");
+    throw recoveryError("RECOVERY_REJECTED", "No verified recovery available. Returned delivery did not pass validation.");
   }
-  const file = await open(output, "wx", 0o600);
   try {
-    await file.writeFile(JSON.stringify({ ...receipt, authorization: auth }, null, 2) + "\n");
-    await file.sync();
-  } finally { await file.close(); }
+    const file = await open(output, "wx", 0o600);
+    try {
+      await file.writeFile(JSON.stringify({ ...receipt, authorization: auth }, null, 2) + "\n");
+      await file.sync();
+    } finally { await file.close(); }
+  } catch {
+    throw recoveryError("RECOVERY_OUTPUT", "Delivery verified but could not be saved. Recover to a new private file.");
+  }
   return { recovered: true, paidAgain: false, action, transaction: receipt.payment.transaction, receiptFile: output,
     ...(action === "page-watch-30d" && { activation: receipt.body.watch.status,
       ...(receipt.status === 202 && { warning: "Poll privately now. Activation may expire 15 minutes after purchase. Do not repurchase." }) }) };

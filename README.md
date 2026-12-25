@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.57.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.58.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.57.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.58.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.57.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.58.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.57.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.58.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1381,6 +1381,52 @@ npx --no-install fetchdelta audit delivery --receipt recovered.json
 With this option, `recoveryStatus` in a returned receipt is `saved-v1` or `unconfirmed`, a storage acknowledgement separate from settlement and not part of the signed body. A completed delivery replaces the pending checkpoint and drops the key. Recovery is best effort for up to **24 hours from the server saving the receipt**. The client stops before signing if the offer lacks support. The seller reserves space before attempting settlement. Failed reservations do not initiate settlement. A failure during or after settlement can still leave an uncertain payment without a saved result. A missing record is **not proof of nonpayment**. Keep the original file and use [reconcile](#if-the-connection-drops). Expired records cannot be read; encrypted data is purged on later reservations.
 
 For HTTP wallet implementers: use the exact GET reviewed after preview with `X-FetchDelta-Recovery: v1` on both the quote and the signed purchase. Require that header on the 402 before signing. Send `Authorization: Bearer fd1_<64 lowercase hex>` **only** on the signed request and on a separate `GET https://fetchdelta.com/api/purchases/recover` with no other credentials, query, payment proof or recovery header. Disable redirects. Never reuse a key. A successful read (200, or 202 for a pending watch) returns the original JSON, `Payment-Response` and `X-FetchDelta-Receipt`, with `X-FetchDelta-Recovery: recovered-v1`. The signed `attemptSha256` is SHA-256 of UTF-8 `network:lowercaseFrom:lowercaseNonce` (including both 0x prefixes). This is a seller-specific read capability, not a standard x402 extension or a guarantee of chain finality.
+
+The JavaScript error `code` distinguishes what happened on **this read**. Do not clear an earlier mismatch just because a later read returned no data. Keep the pending file. None of these errors authorizes a new payment.
+
+| Code | What the client established |
+| --- | --- |
+| `RECOVERY_INPUT` | Invalid local checkpoint or missing output path. No recovery request sent. |
+| `RECOVERY_UNAVAILABLE` | No recovery response to verify. Wrong key, expired or missing record, and transport failures are not evidence of nonpayment. |
+| `RECOVERY_REJECTED` | The server indicated a recovered delivery, but its envelope, payment or content did not pass validation. No output written. |
+| `RECOVERY_OUTPUT` | Validation succeeded, but saving did not. Use a new private output path. Never overwrite the checkpoint. |
+
+#### Second-client handoff
+
+The A2A preview is a message with an optional, edition-pinned HTTP URL. It is not a paid A2A task. Before releasing an authorized payment, the first client syncs the private checkpoint to disk. A second trusted client can read this checkpoint without the wallet or a task lookup. A purchase ID, a transaction hash or an A2A context ID alone is insufficient. Anyone with the bearer capability may read the result, so transfer it only over a protected channel. This is not device or identity authentication.
+
+**Synthetic test.** A local A2A preview selected a three-day forecast. We simulated one x402 settlement and dropped the final response before the buyer process received it. A new Node process recovered the original JSON at +1 hour. A wrong capability and a read at +24 hours both produced `RECOVERY_UNAVAILABLE`. A changed edition or altered content produced `RECOVERY_REJECTED`; a preexisting destination produced `RECOVERY_OUTPUT` without changing the existing file. No extra settlement. The clock here is the test store's clock. This is not a live payment or a test of multi-device authentication.
+
+**Reproduce the verifier only.** Download [the synthetic handoff](https://fetchdelta.com/samples/recovery-handoff.json) as `recovery-handoff.json` in the root of this tagged repository. Run the following with Node 22+ as an ES module in the same directory. It requires no npm install, wallet or network. The file hash pins this example's test key and pre-purchase fields. The test key is **not** a trusted seller key for other input. The fixture has no read capability and cannot recover a purchase.
+
+```js
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { auditDelivery, requestSha256, verifyWeather } from "./agent-client.mjs";
+
+const raw = await readFile("recovery-handoff.json");
+assert.equal(createHash("sha256").update(raw).digest("hex"),
+  "97aa3cce078a84905df7153ac832f3a574633586ae1f4eca38a48599dd16b4f2");
+const { anchor, delivery, publicKey } = JSON.parse(raw);
+const edition = new URL(anchor.url).searchParams.get("edition");
+const expectedRequestSha256 = requestSha256(anchor.url);
+assert.equal(expectedRequestSha256, anchor.authorization.requestSha256);
+function check(body, authorization = anchor.authorization) {
+  const proof = auditDelivery({ ...delivery, body, authorization },
+    { trustedKey: publicKey, expectedRequestSha256 });
+  assert.equal(proof.edition, edition);
+  assert.ok(verifyWeather(body, edition));
+}
+check(delivery.body);
+assert.throws(() => check(delivery.body, { ...anchor.authorization, from: "0x" + "4".repeat(40) }));
+assert.throws(() => check(delivery.body, { ...anchor.authorization, nonce: "0x" + "5".repeat(64) }));
+assert.throws(() => check({ ...delivery.body, edition: "6".repeat(64) }));
+assert.throws(() => check({ ...delivery.body, daily: delivery.body.daily.slice(1) }));
+console.log("Original verified; changed payer, attempt, revision and content rejected.");
+```
+
+The example checks the JSON value, not arbitrary transport bytes. The seller's ES256 receipt binds its normalized result to the original request, payment attempt and claimed settlement. The forecast edition is checked against the buyer's earlier selection. This does not independently establish finality or prove a device received the report.
 
 ## JavaScript
 
