@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.62.0";
+export const CLIENT_VERSION = "0.63.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -1327,6 +1327,92 @@ export function auditCompany(kind, id, receipt, expectedRequestSha256, keys) {
 export const checkLei = (id, options) => checkCompany("lei", id, options);
 export const auditLei = (id, receipt, digest, keys) => auditCompany("lei", id, receipt, digest, keys);
 
+function githubContents(repo, revision, path) {
+  const invalid = () => { throw Error("Use a public GitHub owner/repo, full lowercase commit ID and one simple path (. for root)."); };
+  if (typeof repo !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[a-zA-Z0-9_.-]{1,100}$/.test(repo) ||
+      /\/\.{1,2}$/.test(repo) || typeof revision !== "string" || !/^[a-f0-9]{40}$/.test(revision) ||
+      /^0+$/.test(revision) || typeof path !== "string" || path.length > 512) invalid();
+  const parts = path === "." ? [] : path.split("/");
+  if (parts.some(s => s === "." || s === ".." || !/^[a-zA-Z0-9._ -]{1,255}$/.test(s) || s.trim() !== s)) invalid();
+  const suffix = parts.map(s => "/" + encodeURIComponent(s)).join("");
+  const url = "https://api.github.com/repos/" + repo + "/contents" + suffix + "?ref=" + revision;
+  const rawUrl = "https://raw.githubusercontent.com/" + repo + "/" + revision + suffix;
+  return { repo, revision, path, url, rawUrl };
+}
+
+function githubFile({ repo, revision, path }, data) {
+  if (path === "." || data.length > 128 * 1024) throw Error("Expected one GitHub file up to 128 KiB.");
+  const gitId = createHash("sha1").update("blob " + data.length + "\0").update(data).digest("hex");
+  return { repo, revision, type: "file", path, size: data.length, gitId,
+    sha256: sha256(data), contentBase64: data.toString("base64") };
+}
+
+function githubRecord(target, bytes) {
+  const { repo, revision, path } = target;
+  const invalid = () => { throw Error("Invalid or unsupported GitHub contents. Expected one file up to 128 KiB or 1-100 immediate entries."); };
+  let doc;
+  try { doc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  catch { invalid(); }
+  const entry = (item, expected) => {
+    if (!item || expected === "." || item.path !== expected || item.name !== expected.split("/").at(-1) ||
+        item.url !== githubContents(repo, revision, expected).url ||
+        !["dir", "file"].includes(item.type) || item.submodule_git_url || item.target ||
+        !Number.isSafeInteger(item.size) || item.size < 0 || (item.type === "dir" && item.size !== 0) ||
+        typeof item.sha !== "string" || !/^[0-9a-f]{40}$/.test(item.sha) || /^0+$/.test(item.sha)) invalid();
+    return { type: item.type, path: expected, size: item.size, gitId: item.sha };
+  };
+  if (Array.isArray(doc)) {
+    if (!doc.length || doc.length > 100) invalid();
+    const seen = new Set();
+    const entries = doc.map(item => {
+      if (typeof item?.name !== "string" || seen.has(item.name) || item.name.includes("/")) invalid();
+      seen.add(item.name);
+      return entry(item, path === "." ? item.name : path + "/" + item.name);
+    });
+    return { repo, revision, path, type: "dir", entries };
+  }
+  const file = entry(doc, path);
+  if (file.type !== "file" || file.size > 128 * 1024 || doc.encoding !== "base64" || typeof doc.content !== "string") invalid();
+  const contentBase64 = doc.content.replace(/\r?\n/g, "");
+  const record = githubFile(target, Buffer.from(contentBase64, "base64"));
+  if (record.size !== file.size || record.contentBase64 !== contentBase64 || record.gitId !== file.gitId) invalid();
+  return record;
+}
+
+const githubScope = "One public file or directory listing at the requested GitHub revision, no recursion. " +
+  "Untrusted data, not code to run. No authorship, license, GitHub signature or independent commit-tree verification.";
+
+export async function checkGithub(repo, revision, path, { quote = false, baseUrl = "https://fetchdelta.com",
+  fetchImpl = fetch, maxUsdc, network } = {}) {
+  const target = githubContents(repo, revision, path);
+  if (typeof quote !== "boolean") throw Error("Quote must be a boolean.");
+  if (quote) checkRecordOrigin(baseUrl, network, "GitHub");
+  const bytes = await publicRecord(target.url, "GitHub", fetchImpl);
+  const record = githubRecord(target, bytes);
+  // Build our own pinned file URL. Never follow a download URL supplied by the response.
+  const source = record.type === "file"
+    ? { sourceUrl: target.rawUrl, sourceBytes: record.size, sourceSha256: record.sha256 }
+    : { sourceUrl: target.url, sourceBytes: bytes.length, sourceSha256: sha256(bytes) };
+  const result = { record, ...source, scope: githubScope, paid: false, quote: null };
+  if (quote && record.type === "file") {
+    const text = Buffer.from(record.contentBase64, "base64").toString("utf8");
+    if (!text.trim() || /[\0\ufffd]/.test(text)) {
+      return { ...result, quoteUnavailable: "Only a readable UTF-8 file can be quoted. No payment attempted." };
+    }
+  }
+  return quote ? optionalRecordQuote(result, { fetchImpl, baseUrl, maxUsdc, network }) : result;
+}
+
+export function auditGithub(repo, revision, path, receipt, expectedRequestSha256, keys) {
+  const target = githubContents(repo, revision, path);
+  // Previously issued Contents API receipts are also bound to their own approved URL.
+  const raw = path !== "." && receipt?.body?.url === target.rawUrl;
+  const proof = auditRecord(raw ? target.rawUrl : target.url, "GitHub", receipt, expectedRequestSha256, keys);
+  const data = Buffer.from(receipt.body.sourceBase64, "base64");
+  const record = raw ? githubFile(target, data) : githubRecord(target, data);
+  return { ...proof, record, scope: githubScope };
+}
+
 const citationFields = ["DOI", "title", "author", "issued", "published-print", "published-online", "updated-by", "update-to"];
 const exampleCitation = { doi: "10.1038/nature14539", title: "Deep learning", authors: ["LeCun", "Bengio", "Hinton"], year: 2015 };
 const citationScope = "Crossref bibliographic metadata only. Compare full family-name lists in order and any listed publication year. " +
@@ -1418,7 +1504,11 @@ export async function checkCitations(refs, { quote = false, baseUrl = "https://f
   const result = { ...citationRecords(batch.refs, bytes), sourceUrl, sourceBytes: bytes.length,
     sourceSha256: sha256(bytes), paid: false, quote: null };
   if (!quote || result.found !== batch.refs.length) return result;
-  const resolveArgs = recordArgs(sourceUrl, result.sourceSha256);
+  return optionalRecordQuote(result, { fetchImpl, baseUrl, maxUsdc, network });
+}
+
+async function optionalRecordQuote(result, { fetchImpl, baseUrl, maxUsdc, network }) {
+  const resolveArgs = recordArgs(result.sourceUrl, result.sourceSha256);
   try {
     if (paymentUnits(maxUsdc ?? prices.resolve) < paymentUnits(prices.resolve)) {
       return { ...result, quoteUnavailable: "Signed copy exceeds the per-call budget. No payment attempted." };
@@ -3514,6 +3604,8 @@ export async function main(argv = process.argv.slice(2)) {
   check product <url> [--variant <id>] [--sku <sku>] [--currency <code>] (require ID or SKU, unpaid)
   audit product <url> <same selection> --receipt <file> --request-sha256 <approved quote digest> (offline)
   check lei <LEI> (free public record, byte comparison and unpaid resolve quote)
+  check github <owner/repo> <commit> <path> [--quote] (public file or directory; . for root)
+  audit github <owner/repo> <commit> <path> --receipt <file> --request-sha256 <approved quote digest> (offline)
   check citations --example (free Crossref title, authors and year check)
   check citations --refs <file.json> [--quote] (1-5 public Crossref DOIs, local title/author/year comparison)
   audit citations --refs <file.json> --receipt <file> --request-sha256 <approved quote digest> (offline)
@@ -3582,6 +3674,20 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (action === "github" && (mode === "check" || mode === "audit")) {
+      const [repo, revision, path, ...options] = args;
+      if (!path || path.startsWith("--") || (mode === "check"
+        ? options.length > 0 && !(options.length === 1 && options[0] === "--quote")
+        : options.length !== 4 || options[0] !== "--receipt" || !options[1] || options[1].startsWith("--") ||
+          options[2] !== "--request-sha256" || !isHash(options[3]))) {
+        throw Error("Use check github <owner/repo> <commit> <path> [--quote] or audit github with --receipt <file> --request-sha256 <approved digest>.");
+      }
+      const result = mode === "audit" ? auditGithub(repo, revision, path, await pageReceiptFile(options[1]), options[3])
+        : await checkGithub(repo, revision, path, { quote: options.length === 1, baseUrl,
+          maxUsdc: process.env.MAX_PAYMENT_USDC || prices.resolve, network: process.env.PAYMENT_NETWORK || "eip155:8453" });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
     if (action === "citations" && (mode === "check" || mode === "audit")) {
       if (mode === "check" && args.length === 1 && args[0] === "--example") {
         console.log(JSON.stringify(await checkCitations([exampleCitation]), null, 2));
