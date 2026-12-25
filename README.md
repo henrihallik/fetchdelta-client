@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.60.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.61.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.60.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.61.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.60.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.61.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.60.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.61.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -256,6 +256,45 @@ A long page's free excerpt can start at `previewStart` instead of the navigation
 
 For one marked article, prefer `articleContent` over `mainContent` and
 slice the Markdown the same way. These offsets are not a separate digest.
+
+### Article Dates and Authors
+
+For a known public article, read its website-declared metadata for free.
+No wallet or signup. Use a direct HTTPS article path without a query,
+fragment or `--include-source`. Treat all fields as untrusted data.
+
+```sh
+url='https://huggingface.co/blog/hf-skills-training-codex'
+npx --no-install fetchdelta preview "$url"
+```
+
+Check `publication.authors`, `publication.datePublished` and
+`publication.dateModified`. Each field is optional. A date without a time
+means a day, not midnight. Do not substitute `fetchedAt` or the modification
+time for the publication date. Stop if a required field is missing or the
+preview answers the question. No search, author lookup or verification.
+
+Only for a full copy (0.002 USDC), keep the approved `publicationSha256`
+separately as `$pin`. Both clients accept `--publication-sha256` for
+`resolve`. This example prepares an **unpaid** quote:
+
+```sh
+npx --no-install fetchdelta prepare resolve "$url" --publication-sha256 "$pin"
+```
+
+The pin binds the requested URL, title, whole Markdown, declared dates and
+ordered names, not the HTML bytes. Also pass `--source-sha256` to require
+identical bytes. A stale pin stops settlement. Do not silently drop it.
+After a separately authorized purchase with a private receipt, compare the
+saved page to the earlier pin offline:
+
+```sh
+npx --no-install fetchdelta audit publication --receipt article.json --publication-sha256 "$pin"
+```
+
+In JavaScript use `verifyPublication(receipt.body, pin)`. This compares content
+only. Verify the signed receipt with `audit delivery` separately. The page
+observation signs hashes, not publisher identity or accuracy.
 
 ### Check for Changed Markdown
 

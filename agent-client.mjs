@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.60.0";
+export const CLIENT_VERSION = "0.61.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -31,7 +31,7 @@ const checkpointLimit = 2 * 1024 * 1024;
 const recoverableActions = ["gpu-prices", "gpu-series", "gpu-history", "weather", "x402-market", "x402-scout", "resolve", "pricing-snapshot", "page-watch-30d"];
 const resolvePinFlags = {
   markdownSha256: "--markdown-sha256", sourceSha256: "--source-sha256", tableSha256: "--table-sha256",
-  companySha256: "--company-sha256", productSha256: "--product-sha256",
+  companySha256: "--company-sha256", productSha256: "--product-sha256", publicationSha256: "--publication-sha256",
 };
 const isService = value => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,159}$/.test(value);
 const isHost = value => typeof value === "string" && value.length <= 253 &&
@@ -166,11 +166,12 @@ export function buildEndpoint(baseUrl, action, urls = []) {
       const field = fields.get(urls[i]);
       if (!field || endpoint.searchParams.has(field) || !isHash(urls[i + 1])) {
         if (action === "diff") throw new Error("Diff needs 1 URL and optional unique --since-sha256 and --markdown-sha256 hashes.");
-        throw new Error("Resolve needs 1 URL and optional unique source, company, product, table or Markdown SHA-256 pins from the free preview.");
+        throw new Error("Resolve needs 1 URL and optional unique source, company, product, publication, table or Markdown SHA-256 pins from the free preview.");
       }
       endpoint.searchParams.set(field, urls[i + 1]);
     }
     if (endpoint.searchParams.has("productSha256")) checkProductUrl(urls[0], endpoint.searchParams);
+    if (endpoint.searchParams.has("publicationSha256")) checkPublicationUrl(urls[0], endpoint.searchParams);
     if (endpoint.searchParams.has("companySha256")) {
       if (endpoint.searchParams.has("includeSource")) throw new Error("Use a regular page preview for company data.");
       checkCompanyHomepage(urls[0]);
@@ -183,7 +184,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
   }
   for (const target of pageTargets(action, urls)) endpoint.searchParams.append("url", target);
   // Match the upgrade URLs handed to a buyer by HTTP and A2A.
-  for (const key of ["companySha256", "productSha256"]) {
+  for (const key of ["companySha256", "productSha256", "publicationSha256"]) {
     const pin = endpoint.searchParams.get(key);
     if (!pin) continue;
     endpoint.searchParams.delete(key);
@@ -318,6 +319,14 @@ function checkCompanyHomepage(value) {
   if (u.protocol !== "https:" || u.port || u.username || u.password || /[?#]/.test(u.href) ||
       !/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/?)?$/i.test(u.pathname)) {
     throw new Error("Company data needs a direct HTTPS homepage without query or fragment.");
+  }
+}
+
+function checkPublicationUrl(value, params) {
+  const u = new URL(value);
+  if (typeof value !== "string" || value.length > 2000 || u.href !== value || !/^https:\/\/[^\s\\/?#@]+\/[^\s\\?#]+$/.test(value) ||
+      u.port || params?.has("includeSource") || params?.has("companySha256") || params?.has("productSha256")) {
+    throw new Error("Publication needs a direct HTTPS article without query, fragment, company, product or source attachment.");
   }
 }
 
@@ -1455,6 +1464,32 @@ export function verifyCompanyProfile(page, expected) {
 
 const offerLabel = (v, limit = 200) => typeof v === "string" && v.length > 0 && v.length <= limit &&
   v.trim().replace(/\s+/g, " ") === v && !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\ud800-\udfff\ufffd]/u.test(v);
+
+function publicationMatches(page, expected) {
+  const p = page?.publication;
+  if (!isHash(expected) || page?.publicationSha256 !== expected || page.status !== 200 || page.url !== page.finalUrl ||
+      typeof page.title !== "string" || !page.title || !isHash(page.markdownSha256) || !p || typeof p !== "object" ||
+      Array.isArray(p) || !Object.keys(p).length || !Object.keys(p).every(k => ["authors", "datePublished", "dateModified"].includes(k))) return false;
+  try { checkPublicationUrl(page.url); } catch { return false; }
+  if (p.authors !== undefined && (!Array.isArray(p.authors) || !p.authors.length || p.authors.length > 12 ||
+      new Set(p.authors).size !== p.authors.length || !p.authors.every(v => offerLabel(v) && !/[@<>]|:\/\//.test(v)))) return false;
+  for (const value of [p.datePublished, p.dateModified]) {
+    if (value !== undefined && (typeof value !== "string" || value.length > 29 || value.endsWith("-00:00") ||
+        !/^[1-9]\d{3}-\d\d-\d\d(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00)))?$/.test(value) ||
+        !Number.isFinite(Date.parse(value)) || !new Date(value.slice(0, 10)).toISOString().startsWith(value.slice(0, 10)))) return false;
+  }
+  const { datePublished: start, dateModified: end } = p;
+  if (start && end && (start.length === 10 || end.length === 10
+    ? start.slice(0, 10) > end.slice(0, 10) : Date.parse(start) > Date.parse(end))) return false;
+  const data = ["fetchdelta:publication:v1", page.url, page.title, page.markdownSha256,
+    p.datePublished ?? null, p.dateModified ?? null, p.authors ?? null];
+  return sha256(JSON.stringify(data)) === expected;
+}
+
+export function verifyPublication(page, expected) {
+  return publicationMatches(page, expected) && verifyMarkdown(page, page.markdownSha256);
+}
+
 const currencyCode = v => typeof v === "string" && /^[A-Z]{3}$/.test(v);
 const availabilityStates = new Set(["InStock", "OutOfStock", "BackOrder", "Discontinued", "InStoreOnly", "LimitedAvailability",
   "OnlineOnly", "PreOrder", "PreSale", "SoldOut", "Reserved", "MadeToOrder"]);
@@ -1863,6 +1898,7 @@ export async function checkPagePins(endpoint, preview) {
   const hashes = endpoint.searchParams.getAll("markdownSha256");
   const sources = endpoint.searchParams.getAll("sourceSha256");
   const profiles = endpoint.searchParams.getAll("companySha256");
+  const publications = endpoint.searchParams.getAll("publicationSha256");
   const products = endpoint.searchParams.getAll("productSha256");
   if (endpoint.pathname === "/api/page-watch-30d") {
     if (!products.length && targets.length && endpoint.searchParams.size === targets.length) {
@@ -1877,12 +1913,13 @@ export async function checkPagePins(endpoint, preview) {
     for (const [i, url] of targets.entries()) checkProductPreview(await preview(url, false), url, list[i], true);
     return;
   }
-  const all = [...pins, ...hashes, ...sources, ...profiles, ...products];
+  const all = [...pins, ...hashes, ...sources, ...profiles, ...products, ...publications];
   const limit = endpoint.searchParams.get("maxResultBytes");
   if (targets.length !== 1 || pins.length > 1 || hashes.length > 1 || sources.length > 1 || profiles.length > 1 || products.length > 1 ||
-      (!all.length && !limit) || !all.every(isHash)) throw new Error("Invalid page pins or URL.");
+      publications.length > 1 || (!all.length && !limit) || !all.every(isHash)) throw new Error("Invalid page pins or URL.");
   const include = endpoint.searchParams.getAll("includeSource");
   if (products.length) checkProductUrl(targets[0], endpoint.searchParams);
+  if (publications.length) checkPublicationUrl(targets[0], endpoint.searchParams);
   if (profiles.length) {
     if (include.length) throw new Error("Use a regular page preview for company data.");
     checkCompanyHomepage(targets[0]);
@@ -1897,6 +1934,9 @@ export async function checkPagePins(endpoint, preview) {
     throw Error("Cannot confirm a page minimum within maxResultBytes. No payment attempted.");
   }
   if (products.length) checkProductPreview(page, targets[0], products[0]);
+  if (publications.length && (page?.url !== targets[0] || !publicationMatches(page, publications[0]))) {
+    throw Error("Article missing or changed. No payment attempted.");
+  }
   if (profiles.length) {
     const info = page?.companyPreview;
     if (page?.url !== targets[0] || page.finalUrl !== page.url || page.status !== 200 ||
@@ -2675,7 +2715,8 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
   }
   const daily = expected.pathname === PRODUCTS.weather.path && expected.searchParams.has("days");
   if (daily || expected.pathname === "/api/diff" || expected.searchParams.has("productSha256") || expected.searchParams.has("evidence") ||
-      expected.searchParams.has("markdownSha256") || expected.searchParams.has("tableSha256") || expected.searchParams.has("maxResultBytes")) {
+      expected.searchParams.has("markdownSha256") || expected.searchParams.has("tableSha256") || expected.searchParams.has("publicationSha256") ||
+      expected.searchParams.has("maxResultBytes")) {
     const schema = mcp ? input?.inputSchema :
       paymentRequired.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams;
     if (daily && !schema?.properties?.days) {
@@ -2690,7 +2731,7 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
     if (expected.searchParams.has("productSha256") && schema?.properties?.productSha256?.type !== "string") {
       throw new Error("Quote does not advertise product offer checks. No payment attempted.");
     }
-    for (const key of ["sinceSha256", "markdownSha256", "tableSha256"]) {
+    for (const key of ["sinceSha256", "markdownSha256", "tableSha256", "publicationSha256"]) {
       if (expected.searchParams.has(key) && schema?.properties?.[key]?.type !== "string") {
         throw new Error("Quote does not advertise the required change checks. No payment attempted.");
       }
@@ -3072,6 +3113,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("productSha256")) {
     receipt.previewProductSha256 = endpoint.searchParams.get("productSha256");
   }
+  if (endpoint.pathname === "/api/resolve" && endpoint.searchParams.has("publicationSha256")) {
+    receipt.previewPublicationSha256 = endpoint.searchParams.get("publicationSha256");
+  }
   if (endpoint.pathname === "/api/page-watch-30d" && endpoint.searchParams.has("productSha256")) {
     const pins = endpoint.searchParams.get("productSha256").split(",");
     receipt.previewProductWatch = endpoint.searchParams.getAll("url").map((url, i) => ({ url, productSha256: pins[i] }));
@@ -3113,6 +3157,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   } else if (receipt.previewMarkdownSha256 && (body.url !== endpoint.searchParams.get("url") ||
       !verifyMarkdown(body, receipt.previewMarkdownSha256))) {
     deliveryError ||= "Markdown does not match the preview";
+  } else if (receipt.previewPublicationSha256 && (body.url !== endpoint.searchParams.get("url") ||
+      !verifyPublication(body, receipt.previewPublicationSha256))) {
+    deliveryError ||= "Publication does not match the preview";
   } else if (receipt.previewCompanySha256 && (body.url !== endpoint.searchParams.get("url") ||
       !verifyCompanyProfile(body, receipt.previewCompanySha256))) {
     deliveryError ||= "Company profile does not match the preview";
@@ -3489,6 +3536,7 @@ export async function main(argv = process.argv.slice(2)) {
   compare pricing-snapshot --receipt <file> (offline)
   audit tables --receipt <pinned-resolve-receipt> (offline)
   audit company-profile --receipt <pinned-resolve-receipt> (offline, website claims only)
+  audit publication --receipt <pinned-resolve-receipt> --publication-sha256 <approved digest> (offline)
   audit product-offers --receipt <pinned-resolve-receipt> (offline, page-declared prices only)
   audit product-watch --receipt <private-watch-receipt> (offline, initial offers only)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
@@ -3500,7 +3548,7 @@ export async function main(argv = process.argv.slice(2)) {
   pay weather: append --request-sha256 <approved digest> --receipt <file> --summary-only [--recoverable].
   audit page --receipt <file> --url <requested-url> [--source <original-bytes> | --extract-source <new-file>] [--sample] (offline)
     observationSha256 covers the compact signed JWS, with no trailing newline. No timestamp request is sent.
-  inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash> | --product-sha256 <hash>] [--receipt <file>]
+  inspect|prepare|pay resolve <url> [--source-sha256 <hash>] [--include-source] [--markdown-sha256 <hash>] [--table-sha256 <hash>] [--company-sha256 <hash> | --product-sha256 <hash> | --publication-sha256 <hash>] [--receipt <file>]
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
   inspect|pay gpu-prices [fixed-count options only] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
@@ -3754,6 +3802,18 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       const { body, deliveryError, previewProductSha256 } = JSON.parse(await readFile(args[1], "utf8"));
       if (deliveryError || !verifyProductOffers(body, previewProductSha256)) throw new Error("Invalid product offers. Do not repurchase.");
       console.log(JSON.stringify({ matchesSavedOffers: true, productSha256: previewProductSha256, count: body.product.offers.length }));
+      return;
+    }
+    if (mode === "audit" && action === "publication") {
+      if (args.length !== 4 || args[0] !== "--receipt" || args[2] !== "--publication-sha256" || !isHash(args[3])) {
+        throw new Error("Use audit publication --receipt <file> --publication-sha256 <approved digest>.");
+      }
+      const { body, deliveryError, previewPublicationSha256 } = JSON.parse(await readFile(args[1], "utf8"));
+      if (deliveryError || previewPublicationSha256 !== args[3] || !verifyPublication(body, args[3])) {
+        throw new Error("Publication mismatch. Do not repurchase.");
+      }
+      console.log(JSON.stringify({ matchesPublication: true, publicationSha256: args[3],
+        url: body.url, title: body.title, publication: body.publication, verifiedAuthorship: false }));
       return;
     }
     if (mode === "audit" && action === "company-profile") {

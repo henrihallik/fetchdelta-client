@@ -52,6 +52,7 @@ function callParams(baseUrl, action, urls, retainAccess = false) {
         ...(endpoint.searchParams.has("tableSha256") ? { tableSha256: endpoint.searchParams.get("tableSha256") } : {}),
         ...(endpoint.searchParams.has("companySha256") ? { companySha256: endpoint.searchParams.get("companySha256") } : {}),
         ...(endpoint.searchParams.has("productSha256") ? { productSha256: endpoint.searchParams.get("productSha256") } : {}),
+        ...(endpoint.searchParams.has("publicationSha256") ? { publicationSha256: endpoint.searchParams.get("publicationSha256") } : {}),
         ...(endpoint.searchParams.has("markdownSha256") ? { markdownSha256: endpoint.searchParams.get("markdownSha256") } : {}) },
     ...(retainAccess ? { _meta: {
       "com.fetchdelta/mcp-discovery": true,
@@ -107,7 +108,7 @@ async function pinMcp(client, baseUrl, action, urls, expected, recoverable = fal
   }
   if (action === "pricing-snapshot" || action === "diff" || (action === "page-watch-30d" && (recoverable || params.arguments.productSha256)) || (action === "resolve" &&
       (params.arguments.sourceSha256 || params.arguments.tableSha256 || params.arguments.markdownSha256 ||
-       params.arguments.companySha256 || params.arguments.productSha256 || params.arguments.maxResultBytes))) {
+       params.arguments.companySha256 || params.arguments.productSha256 || params.arguments.publicationSha256 || params.arguments.maxResultBytes))) {
     const check = action === "pricing-snapshot" ? pinPriceEvidence : action === "diff" ? pinDiff : checkPagePins;
     const checked = await check(expected, async url => {
       const preview = await client.callTool({ name: "preview_page", arguments: {
