@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.64.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.65.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.64.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.65.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.64.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.65.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.64.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.65.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1176,6 +1176,50 @@ curl -fsS https://fetchdelta.com/a2a -H 'Content-Type: application/json' -H 'A2A
 The [free sample](https://fetchdelta.com/api/gpu-prices/preview) includes one rate when available, provider count, model IDs, dated sources, a weekly benchmark where supported, coverage, edition and archive metadata. Check dates before purchase. These reports do not rent GPUs or confirm capacity.
 
 Use an exact rental ID from `models` (such as `h100-sxm`) or pass a weekly ID from `archive.models` unchanged (such as `nvidia-h100`). A weekly ID matches a rental family only if both exist in this edition. Never strip the vendor or substitute a different variant when `comparisonAvailable` is false. Use the same ID and options for the preview and purchase. United Compute listings with conflicting memory sizes are not ranked; `coverage.excludedVramConflicts`, when present, counts these exclusions across the edition.
+
+### From model memory to GPU rental estimates
+
+Already have a local [hf-mem](https://github.com/alvarobartt/hf-mem)
+inference estimate? One free HTTP preview finds single-node GPU families
+by memory and estimated whole-job cost. No wallet, paid call, rental or
+model upload. Only the derived GPU count, minimum GB per card, hours,
+placement, market and optional area go to FetchDelta. The budget stays
+local. The client never invokes hf-mem, downloads models or follows URLs
+in the input.
+
+```sh
+npx --no-install fetchdelta shortlist gpu --hf-mem estimate.json --hours 12 --budgetUsd 50 --area eu
+```
+
+Or, with the separate estimator available through `uvx` (it contacts
+Hugging Face for the specified public model):
+
+```sh
+uvx hf-mem@1.1.5 Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218 --max-model-len 8192 --gpu-memory 24GB -o json | npx --no-install fetchdelta shortlist gpu --hf-mem - --hours 24 --budgetUsd 25
+```
+
+- One UTF-8 hf-mem 1.x JSON result up to 64 KiB, with estimated overhead
+  and `recommended_gpu_memory` in bytes. Use a single Safetensors or GGUF
+  estimate, not a file list, CPU offload, training estimate or ONNX model.
+  Inspect any warnings in the original file: only the count is printed.
+- Without a fit check, search for one GPU. With a check, require
+  `fit.fits` and preserve the evaluated GPU count (not `needed`) and at
+  least the tested memory per card. A failed fit stops locally. Run the
+  estimator again for different hardware or a different context.
+- The floor is the larger of the recommended bytes per evaluated GPU
+  and the tested bytes per GPU, rounded **up** to decimal GB.
+  For instance, 16 GiB requires at least 18 GB by this conservative
+  filter. It can miss providers that label GiB as GB. A memory match
+  proves neither runtime, dtype, device or interconnect compatibility,
+  nor availability. Recheck the exact hardware before renting.
+- `--hours` is required. `--market` is `on_demand` (default) or `spot`.
+  Optional `--budgetUsd` compares the whole-job rental estimate, not the
+  API price. One cheap provider does not mean two meet the budget. Use
+  `secondWithinBudget` when set. An empty list means no match.
+- Follow a selected family's **free** `previewPath` on the same origin.
+  Keep the edition and filters, check source dates and billed GPUs, and
+  require `comparisonAvailable` before considering the separate 0.02 USDC
+  provider comparison. No payment is needed to stop at the free sample.
 
 ### How many GPUs fit a rental budget?
 

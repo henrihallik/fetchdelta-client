@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.64.0";
+export const CLIENT_VERSION = "0.65.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -402,17 +402,15 @@ export async function previewMarket(baseUrl, fetchImpl = fetch, service = null) 
   return data;
 }
 
-// Decode an existing challenge locally. Never contact an endpoint named by the quote.
 const QUOTE_FILE_LIMIT = 256 * 1024;
-async function readQuote(path) {
-  const limitError = "Expected one unpaid quote up to 256 KiB.";
-  if (path !== "-") return readBoundedFile(path, QUOTE_FILE_LIMIT, limitError);
-  if (process.stdin.isTTY) throw new Error("Pipe one unpaid quote to --quote -.");
+async function readLocalInput(path, limit, limitError, stdinError) {
+  if (path !== "-") return readBoundedFile(path, limit, limitError);
+  if (process.stdin.isTTY) throw new Error(stdinError);
   const chunks = [];
   let bytes = 0;
   for await (const chunk of process.stdin) {
     bytes += chunk.length;
-    if (bytes > QUOTE_FILE_LIMIT) throw new Error(limitError);
+    if (bytes > limit) throw new Error(limitError);
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
@@ -420,6 +418,7 @@ async function readQuote(path) {
 
 const atomicAmount = value => typeof value === "string" && /^[1-9][0-9]{0,77}$/.test(value) && BigInt(value) < (1n << 256n);
 
+// Decode an existing challenge locally. Never contact an endpoint named by the quote.
 function sellerQuote(host, input, { network } = {}) {
   if (!isHost(host)) throw new Error("Expected the independent lowercase API hostname.");
   if (network !== undefined && network !== "eip155:8453") throw new Error("Only Base mainnet (eip155:8453) is supported.");
@@ -514,6 +513,7 @@ export async function checkSellerQuote(host, input, fetchImpl = fetch, options) 
   };
 }
 
+const gpuBudget = /^(?:0[.](?:0[1-9]|[1-9][0-9]?)|[1-9][0-9]{0,8}(?:[.][0-9]{1,2})?)$/;
 export function gpuPreviewEndpoint(baseUrl, args = []) {
   const index = args.findIndex((key, i) => i % 2 === 0 && key === "--budgetUsd");
   const fixed = index < 0 ? args : [...args.slice(0, index), ...args.slice(index + 2)];
@@ -522,7 +522,7 @@ export function gpuPreviewEndpoint(baseUrl, args = []) {
   if (index >= 0) {
     const q = endpoint.searchParams;
     const amount = args[index + 1];
-    if (!/^(?:0[.](?:0[1-9]|[1-9][0-9]?)|[1-9][0-9]{0,8}(?:[.][0-9]{1,2})?)$/.test(amount) ||
+    if (!gpuBudget.test(amount) ||
         !q.has("model") || q.get("model").toLowerCase() === "any" || !q.has("hours") ||
         q.has("gpus") || q.has("requireDaily") || q.get("market") === "both") {
       throw new Error("Use --budgetUsd 0.01-999999999.99 with a specific GPU model, hours and one market, without gpus or requireDaily.");
@@ -538,6 +538,86 @@ export async function previewGpu(endpoint, fetchImpl = fetch) {
   return readJsonResponse(await fetchImpl(url, {
     headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30000),
   }));
+}
+
+// hf-mem reports bytes for the whole configuration. Never divide the
+// single-card total by a suggested count or discard runtime headroom.
+function gpuMemoryFloor(data) {
+  const invalid = () => { throw Error("Expected one complete hf-mem 1.x GPU estimate without CPU offload."); };
+  const positive = n => Number.isSafeInteger(n) && n > 0;
+  if (!/^hf-mem@1[.]\d+[.]\d+$/.test(data?.version) || !["safetensors", "gguf"].includes(data.format) ||
+      data.files !== undefined || data.offloaded !== null || !Array.isArray(data.warnings) ||
+      !data.warnings.every(w => typeof w === "string")) invalid();
+  const { weights, kv_cache: cache, overhead, total, fit, recommended_gpu_memory: bytes,
+    gpu_memory_utilization: utilization } = data;
+  if (!positive(total) || !positive(bytes) || !positive(weights?.bytes) || !positive(overhead?.bytes) ||
+      !(cache === null || (Number.isSafeInteger(cache?.bytes) && cache.bytes >= 0)) ||
+      total !== weights.bytes + (cache?.bytes ?? 0) + overhead.bytes ||
+      !Number.isFinite(utilization) || utilization <= 0 || utilization > 1) invalid();
+  let gpus = 1;
+  if (fit !== null) {
+    if (fit?.fits !== true) throw Error("hf-mem did not confirm this GPU setup. Re-estimate before comparing rentals.");
+    gpus = fit.gpus === null ? 1 : fit.gpus;
+    if (!positive(gpus) || gpus > 1024 || !positive(fit.required) || fit.required < weights.bytes ||
+        !positive(fit.gpu_memory) || !positive(fit.usable) || fit.usable !== Math.floor(fit.gpu_memory * utilization) ||
+        fit.required > gpus * fit.usable ||
+        bytes > gpus * fit.gpu_memory || (fit.startup_required !== undefined &&
+          (!positive(fit.startup_required) || fit.startup_required > gpus * fit.usable)) ||
+        (fit.capacity_required !== undefined && (!positive(fit.capacity_required) || bytes < fit.capacity_required))) invalid();
+  }
+  const reserve = data.startup_reserve_per_gpu ?? 0;
+  if (!Number.isSafeInteger(reserve) || reserve < 0 ||
+      bytes < Math.ceil(Math.max((fit?.required ?? total) + gpus * reserve, fit?.startup_required ?? 0) / utilization)) invalid();
+  // Don't downsize a checked card: runtime overhead can depend on its
+  // capacity. Provider labels are GB, not guaranteed usable GiB.
+  const testedBytesPerGpu = fit?.gpu_memory ?? null;
+  const minVram = Math.ceil(Math.max(bytes / gpus, testedBytesPerGpu ?? 0) / 1e9);
+  if (minVram > 1024) throw Error("hf-mem estimate exceeds the GPU search range.");
+  return { gpus, minVram, recommendedBytes: bytes, testedBytesPerGpu, warningCount: data.warnings.length };
+}
+
+export async function shortlistGpu(baseUrl, estimate, args, fetchImpl = fetch) {
+  const memory = gpuMemoryFloor(estimate);
+  const options = new Map();
+  for (let i = 0; i < args.length; i += 2) {
+    const key = args[i], value = args[i + 1];
+    if (!["--hours", "--market", "--area", "--budgetUsd"].includes(key) || options.has(key) ||
+        typeof value !== "string" || (key === "--budgetUsd" && !gpuBudget.test(value))) {
+      throw Error("Use --hours with optional --market, --area and --budgetUsd for the GPU shortlist.");
+    }
+    options.set(key, value);
+  }
+  const market = options.get("--market") ?? "on_demand";
+  if (!options.has("--hours") || !["on_demand", "spot"].includes(market)) throw Error("Specify GPU hours and one market.");
+  const budget = options.has("--budgetUsd") ? Number(options.get("--budgetUsd")) : null;
+  const inputs = ["--model", "any", "--gpus", memory.gpus, "--minVram", memory.minVram,
+    "--hours", options.get("--hours"), "--placement", "single_node", "--market", market];
+  if (options.has("--area")) inputs.push("--area", options.get("--area"));
+  const endpoint = buildEndpoint(baseUrl, "gpu-prices", inputs);
+  const data = await previewGpu(endpoint, fetchImpl);
+  const { edition, pricesAsOf, weeklyAsOf, settleBefore, query, familyEstimates, provenance } = data;
+  checkCutoff(endpoint, data);
+  const invalid = () => { throw Error("Inconsistent GPU family preview. Stop and review the free search."); };
+  if (!isHash(edition) || !matchesGpuQuery(endpoint, query) ||
+      Object.keys(query).some(k => !endpoint.searchParams.has(k)) || !Array.isArray(familyEstimates) ||
+      data.comparisonAvailable !== false || !Array.isArray(data.purchases) || data.purchases.length) invalid();
+  const families = [];
+  const seen = new Set();
+  for (const { family, providers, lowestTotalUsd: low, secondProviderTotalUsd: second, previewPath } of familyEstimates) {
+    if (typeof family !== "string" || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(family) || family === "any" || seen.has(family) ||
+        !Number.isSafeInteger(providers) || providers < 1 || !Number.isFinite(low) || low <= 0 ||
+        (providers === 1 ? second !== null : !Number.isFinite(second) || second < low)) invalid();
+    seen.add(family);
+    const params = new URLSearchParams(endpoint.search);
+    params.set("model", family);
+    params.set("edition", edition);
+    if (previewPath !== "/api/gpu-prices/preview?" + params) invalid();
+    if (budget !== null && low > budget) continue;
+    families.push({ family, providers, lowestTotalUsd: low, secondProviderTotalUsd: second, previewPath,
+      ...(budget !== null && { secondWithinBudget: second !== null && second <= budget }) });
+  }
+  return { memory, query, edition, pricesAsOf, weeklyAsOf, settleBefore, families, provenance,
+    note: "Free estimate only. Review hf-mem warnings locally. Check runtime, precision, usable VRAM, interconnect and stock for the exact hardware. No booking or payment." };
 }
 
 function gpuSpelling(model) {
@@ -609,15 +689,19 @@ function matchesDaily(query, index, required, preview) {
     : index.rows.every(valid);
 }
 
-function matchesGpuWorkload(endpoint, result, rows, preview = false) {
+function matchesGpuQuery(endpoint, q) {
   const params = endpoint.searchParams;
-  const q = result.query;
   const placement = params.get("placement") ?? "any";
   return q?.model === (params.get("model") ?? "h100").toLowerCase() &&
     q.gpus === Number(params.get("gpus") ?? 1) && q.hours === Number(params.get("hours") ?? 24) &&
     q.market === (params.get("market") ?? "on_demand") &&
     q.minVram === (params.has("minVram") ? Number(params.get("minVram")) : null) &&
-    q.placement === placement && q.area === (params.get("area") ?? undefined) &&
+    q.placement === placement && q.area === (params.get("area") ?? undefined);
+}
+
+function matchesGpuWorkload(endpoint, result, rows, preview = false) {
+  const { query: q } = result, params = endpoint.searchParams;
+  return matchesGpuQuery(endpoint, q) &&
     matchesDaily(q, result.dailyIndex, params.get("requireDaily"), preview) &&
     (!q.area || (result.benchmark === null && result.dailyIndex === null)) && validGpuRows(q, rows);
 }
@@ -3695,6 +3779,8 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453]
     Unpaid JSON or PAYMENT-REQUIRED. Inspect offline; check sends only host to FetchDelta.
   shortlist data-qa --records <directory.json> [--limit 1..10] (T1 only, offline)
+  shortlist gpu --hf-mem <estimate.json | -> --hours 24 [--market on_demand|spot] [--area eu|us] [--budgetUsd 50]
+    Reads a local inference estimate. Free single-node family previews only, no wallet or booking.
   preview|inspect|prepare|pay data-qa (--record <file> | --records <file> --pick <recordSha256>) [--edition <hash>] [--receipt <file> for pay]
   audit data-qa --receipt <file> [--a2a-card <file>] [--mcp-card <file>] (offline)
   audit delivery --receipt <file> [--request-sha256 <hash from prepare>] [--sample] (offline)
@@ -3862,12 +3948,23 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
           !(args.length === 4 || (args.length === 6 && args[4] === "--network" && args[5] === "eip155:8453"))) {
         throw new Error("Use inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453].");
       }
-      const bytes = await readQuote(args[3]);
+      const bytes = await readLocalInput(args[3], QUOTE_FILE_LIMIT,
+        "Expected one unpaid quote up to 256 KiB.", "Pipe one unpaid quote to --quote -.");
       const raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       const options = { network: args[5] };
       const summary = mode === "inspect" ? inspectSellerQuote(args[1], raw, options)
         : await checkSellerQuote(args[1], raw, fetch, options);
       console.log(JSON.stringify(summary, null, 2));
+      return;
+    }
+    if (mode === "shortlist" && action === "gpu") {
+      if (args[0] !== "--hf-mem" || !args[1]) throw Error("Use shortlist gpu --hf-mem <file | -> --hours 24.");
+      const bytes = await readLocalInput(args[1], 64 * 1024,
+        "Expected one hf-mem result up to 64 KiB.", "Pipe one hf-mem result to --hf-mem -.");
+      let estimate;
+      try { estimate = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+      catch { throw Error("Invalid hf-mem JSON. Use a single estimate with -o json."); }
+      console.log(JSON.stringify(await shortlistGpu(baseUrl, estimate, args.slice(2)), null, 2));
       return;
     }
     if (mode === "shortlist" && action === "data-qa") {
