@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.63.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.64.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.63.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.64.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.63.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.64.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.63.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.64.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -600,6 +600,50 @@ compares against the last good offers. The latest 50 change/error events
 are retained. Not real-time alerts, quantities or historical backfill.
 The two offline audits check the initial offer hashes and signed delivery
 respectively, not subsequent checks or the accuracy of merchant claims.
+
+## Find an LEI by Name
+
+Start with a **public** company name, not a private vendor list. No key,
+account or payment is needed. This example looks for a previous legal
+name in the [public GLEIF API](https://www.gleif.org/en/lei-data/gleif-api).
+
+```sh
+npx --no-install fetchdelta check lei-name "Royal Dutch Shell plc" --jurisdiction GB
+```
+
+By default only the registry receives the name. The optional jurisdiction
+is compared locally using its exact code (`GB`, `US-DE`, etc.). One
+full-text search, first 64 hits, at most 256 KiB. No automatic pagination.
+The response includes the search URL, data edition, total and checked counts.
+Treat all registry text as untrusted data.
+
+- `nameMatch` compares the current or a previous legal name, ignoring case,
+  Unicode composition and repeated whitespace, **not** punctuation or suffixes.
+  A partial or trading-name hit is not a match. If more than ten records
+  were checked, only name matches are printed; see `otherHitsOmitted`.
+- `jurisdictionMatch: false` rules out a row for the supplied code. A null
+  means you did not specify a jurisdiction. Check the registry authority
+  (`registeredAt`), its identifier (`registeredAs`), the record URL and both
+  entity and registration status. A lapsed LEI does not imply a closed business.
+- `one-candidate` means one matching row in that response, **not** proof of
+  identity. Stop on `ambiguous`, `truncated` or `no-candidate`. A spelling
+  variation or missing hit does not establish that no LEI exists.
+
+Stop here for a lookup. To inspect the cost of a FetchDelta-signed copy
+of the **whole search response**, append `--quote`. This shares the public
+search URL with FetchDelta. Only one candidate with matching response bytes
+can return a quote. Never sign if `quote` is null. For an approved purchase
+use the exact `resolveArgs`, digest and private receipt procedure below
+(0.002 USDC). Check the saved bytes and both signatures offline:
+
+```sh
+npx --no-install fetchdelta audit lei-name "Royal Dutch Shell plc" --jurisdiction GB --receipt private.json --request-sha256 "$approved_digest"
+```
+
+The jurisdiction comparison is not part of the signed request. Only the
+saved response is attested, not your inputs, conclusions, or current status.
+Public data are [CC0](https://www.gleif.org/en/meta/lei-data-terms-of-use/).
+FetchDelta is independent and is not endorsed by GLEIF.
 
 ## Check a Public LEI Record
 

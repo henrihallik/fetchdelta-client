@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CLIENT_VERSION = "0.63.0";
+export const CLIENT_VERSION = "0.64.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -1326,6 +1326,83 @@ export function auditCompany(kind, id, receipt, expectedRequestSha256, keys) {
 
 export const checkLei = (id, options) => checkCompany("lei", id, options);
 export const auditLei = (id, receipt, digest, keys) => auditCompany("lei", id, receipt, digest, keys);
+
+const jurisdictionCode = /^[A-Z]{2}(?:-[A-Z0-9]{1,3})?$/;
+const leiSearchLimit = 64;
+
+function leiSearchUrl(name, jurisdiction) {
+  if (!recordText(name) || name.length > 180 || !name.isWellFormed() || name.trim() !== name ||
+      name.startsWith("--") || !/[\p{L}\p{N}]/u.test(name) || /[:/@?#\\\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) {
+    throw Error("Use one public company name (up to 180 characters), not a URL or private data.");
+  }
+  if (jurisdiction !== undefined && (typeof jurisdiction !== "string" || !jurisdictionCode.test(jurisdiction))) {
+    throw Error("Use the exact uppercase jurisdiction code, e.g. GB or US-DE.");
+  }
+  // A comma separates filter values unless escaped. Keep jurisdiction local
+  // so that conflicting hits remain visible, and do not request page two.
+  return "https://api.gleif.org/api/v1/lei-records?" +
+    new URLSearchParams({ "filter[fulltext]": name.replaceAll(",", "\\,"), "page[size]": String(leiSearchLimit) });
+}
+
+function leiNameResults(name, jurisdiction, bytes) {
+  const invalid = () => { throw Error("Missing or unexpected public LEI search response."); };
+  let doc;
+  try { doc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  catch { invalid(); }
+  const { meta, data } = doc ?? {};
+  const page = meta?.pagination, total = page?.total, publishedAt = meta?.goldenCopy?.publishDate;
+  if (doc?.errors || !Array.isArray(data) || !recordText(publishedAt) || !Number.isFinite(Date.parse(publishedAt)) ||
+      !Number.isSafeInteger(total) || total < 0 || data.length !== Math.min(total, leiSearchLimit) ||
+      page.currentPage !== 1 || page.perPage !== leiSearchLimit || page.from !== (total ? 1 : null) ||
+      page.to !== (data.length || null) || page.lastPage !== Math.max(1, Math.ceil(total / leiSearchLimit))) invalid();
+  const seen = new Set();
+  // Never drop punctuation, suffixes, accents or words to promote a full-text hit.
+  const key = value => value.normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
+  const wanted = key(name);
+  const records = data.map(row => {
+    const record = leiRecord(row?.id, { meta, data: row }, invalid);
+    const recordUrl = leiUrl(record.lei);
+    const { registeredAt, registeredAs, otherNames } = row.attributes.entity;
+    if (seen.has(record.lei) || !jurisdictionCode.test(record.jurisdiction) || !Array.isArray(otherNames) ||
+        !otherNames.every(n => recordText(n?.name) && recordText(n.type)) ||
+        (registeredAt?.id != null && !recordText(registeredAt.id)) ||
+        (registeredAs != null && !recordText(registeredAs))) invalid();
+    seen.add(record.lei);
+    const former = otherNames.find(n => n.type === "PREVIOUS_LEGAL_NAME" && key(n.name) === wanted);
+    const current = key(record.legalName) === wanted;
+    return { ...record, recordUrl, registeredAt: registeredAt?.id ?? null, registeredAs: registeredAs ?? null,
+      nameMatch: current ? "current" : former ? "previous" : "other-hit",
+      matchedName: current ? record.legalName : former?.name ?? null,
+      jurisdictionMatch: jurisdiction === undefined ? null : jurisdiction === record.jurisdiction };
+  });
+  const sameName = records.filter(r => r.nameMatch !== "other-hit");
+  const matches = sameName.filter(r => r.jurisdictionMatch !== false);
+  const truncated = total > records.length;
+  const outcome = truncated ? "truncated" : matches.length > 1 ? "ambiguous" :
+    matches.length === 1 ? "one-candidate" : "no-candidate";
+  const visible = records.length > 10 ? sameName : records;
+  return { publishedAt, total, truncated, jurisdiction: jurisdiction ?? null, records: visible, outcome,
+    checked: records.length, otherHitsOmitted: records.length - visible.length,
+    scope: "First page of a free public full-text search. Names and jurisdiction are local comparisons, not identity verification. No match does not establish absence of an LEI." };
+}
+
+export async function checkLeiName(name, { jurisdiction, quote = false, baseUrl = "https://fetchdelta.com",
+  fetchImpl = fetch, maxUsdc, network } = {}) {
+  const sourceUrl = leiSearchUrl(name, jurisdiction);
+  if (typeof quote !== "boolean") throw Error("Quote must be a boolean.");
+  if (quote) checkRecordOrigin(baseUrl, network, "LEI");
+  const bytes = await publicRecord(sourceUrl, "LEI search", fetchImpl);
+  const result = { ...leiNameResults(name, jurisdiction, bytes), sourceUrl, sourceBytes: bytes.length,
+    sourceSha256: sha256(bytes), paid: false, quote: null };
+  if (!quote || result.outcome !== "one-candidate") return result;
+  return optionalRecordQuote(result, { fetchImpl, baseUrl, maxUsdc, network });
+}
+
+export function auditLeiName(name, receipt, expectedRequestSha256, { jurisdiction, ...keys } = {}) {
+  const proof = auditRecord(leiSearchUrl(name, jurisdiction), "LEI search", receipt, expectedRequestSha256, keys);
+  const result = leiNameResults(name, jurisdiction, Buffer.from(receipt.body.sourceBase64, "base64"));
+  return { ...proof, ...result, scope: result.scope + " Only the saved response is signed, not the jurisdiction or comparisons." };
+}
 
 function githubContents(repo, revision, path) {
   const invalid = () => { throw Error("Use a public GitHub owner/repo, full lowercase commit ID and one simple path (. for root)."); };
@@ -3604,6 +3681,8 @@ export async function main(argv = process.argv.slice(2)) {
   check product <url> [--variant <id>] [--sku <sku>] [--currency <code>] (require ID or SKU, unpaid)
   audit product <url> <same selection> --receipt <file> --request-sha256 <approved quote digest> (offline)
   check lei <LEI> (free public record, byte comparison and unpaid resolve quote)
+  check lei-name "<company name>" [--jurisdiction <code>] [--quote] (free, up to 64 public hits)
+  audit lei-name "<company name>" [--jurisdiction <code>] --receipt <file> --request-sha256 <approved digest> (offline)
   check github <owner/repo> <commit> <path> [--quote] (public file or directory; . for root)
   audit github <owner/repo> <commit> <path> --receipt <file> --request-sha256 <approved quote digest> (offline)
   check citations --example (free Crossref title, authors and year check)
@@ -3674,6 +3753,21 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     const baseUrl = process.env.API_BASE_URL || "https://fetchdelta.com";
+    if (action === "lei-name" && (mode === "check" || mode === "audit")) {
+      const [name, ...options] = args;
+      const jurisdiction = options[0] === "--jurisdiction" ? options.splice(0, 2)[1] ?? "" : undefined;
+      if (!name || (mode === "check"
+        ? options.length > 0 && !(options.length === 1 && options[0] === "--quote")
+        : options.length !== 4 || options[0] !== "--receipt" || !options[1] || options[1].startsWith("--") ||
+          options[2] !== "--request-sha256" || !isHash(options[3]))) {
+        throw Error("Use check lei-name <name> [--jurisdiction <code>] [--quote] or audit with --receipt <file> --request-sha256 <approved digest>.");
+      }
+      const result = mode === "audit" ? auditLeiName(name, await pageReceiptFile(options[1]), options[3], { jurisdiction })
+        : await checkLeiName(name, { jurisdiction, quote: options.length === 1, baseUrl,
+          maxUsdc: process.env.MAX_PAYMENT_USDC || prices.resolve, network: process.env.PAYMENT_NETWORK || "eip155:8453" });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
     if (action === "github" && (mode === "check" || mode === "audit")) {
       const [repo, revision, path, ...options] = args;
       if (!path || path.startsWith("--") || (mode === "check"
