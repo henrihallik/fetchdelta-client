@@ -5,7 +5,7 @@ import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "no
 import { gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 
-export const CLIENT_VERSION = "0.66.0";
+export const CLIENT_VERSION = "0.67.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -97,7 +97,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     return endpoint;
   }
   if (action === "weather") {
-    const allowed = ["city", "country", "lat", "lon", "station", "days", "timezone", "localHours", "maxPrecipPct", "maxWindKph", "minTempC", "maxTempC", "durationHours", "eventStart", "requireWindow", "requireObservation", "edition"];
+    const allowed = ["city", "country", "lat", "lon", "station", "days", "hours", "timezone", "localHours", "maxPrecipPct", "maxWindKph", "minTempC", "maxTempC", "durationHours", "eventStart", "requireWindow", "requireObservation", "edition"];
     if (!Array.isArray(urls) || urls.length % 2) throw new Error("Weather requires named options.");
     const q = endpoint.searchParams;
     for (let i = 0; i < urls.length; i += 2) {
@@ -113,6 +113,9 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     if (q.has("lat") !== q.has("lon") || Number(q.has("city")) + Number(q.has("lat")) + Number(q.has("station")) !== 1 ||
         (q.has("country") && !q.has("city"))) {
       throw new Error("Use --city [--country], --lat with --lon, or --station.");
+    }
+    if (q.has("hours") && (!/^([1-9]|[1-3][0-9]|4[0-8])$/.test(q.get("hours")) || q.has("days") || q.has("eventStart"))) {
+      throw new Error("Use --hours 1-48 for hourly forecasts and windows only, without --days or --eventStart.");
     }
     if (q.has("days") && (!/^[1-7]$/.test(q.get("days")) || q.has("eventStart") || q.has("requireWindow"))) {
       throw new Error("Use --days 1-7 for daily summaries only, without --eventStart or --requireWindow.");
@@ -2635,6 +2638,7 @@ function observationMatches(data, endpoint, preview) {
 function forecastLimitsMatch(data, endpoint) {
   const q = endpoint.searchParams;
   if (data?.dailyCount !== (q.has("days") ? Number(q.get("days")) : undefined)) return false;
+  if (data?.hourlyCount !== (q.has("hours") ? Number(q.get("hours")) : undefined)) return false;
   if (data?.limits?.localHours !== (q.get("localHours") ?? undefined) ||
       (q.has("localHours") && (!validLocalHours(q.get("localHours")) || (!q.has("city") && !q.has("timezone"))))) return false;
   const defaults = { durationHours: 2, maxPrecipPct: 25, maxWindKph: 20, minTempC: null, maxTempC: null };
@@ -2671,15 +2675,22 @@ function dailySpanMatches(data, start, firstDate) {
 
 function forecastSpanMatches(data) {
   const start = Date.parse(data?.forecastStart);
+  if (!Number.isFinite(start) || start % 3600000 || data.currentHour?.end !== data.forecastStart) return false;
+  if (data.hourlyCount !== undefined) {
+    const count = data.hourlyCount;
+    return Number.isInteger(count) && count >= 1 && count <= 48 && validDailyZone(data.dailyTimezone) &&
+      Date.parse(data.forecastEnd) === start + count * 3600000 &&
+      !["dailyCount", "daily", "dailyBasis", "event", "firstDate", "lastDate", "remainingToday",
+        "remainingHoursToday", "todayDate", "windowDates"].some(key => Object.hasOwn(data, key));
+  }
   const date = utcDay(data?.firstDate);
-  return Number.isFinite(start) && start % 3600000 === 0 && data.currentHour?.end === data.forecastStart &&
-    Number.isFinite(date) && Number.isInteger(data.remainingHoursToday) && data.remainingHoursToday >= 0 && data.remainingHoursToday <= 25 &&
+  return Number.isFinite(date) && Number.isInteger(data.remainingHoursToday) && data.remainingHoursToday >= 0 && data.remainingHoursToday <= 25 &&
     (data.dailyCount !== undefined ? dailySpanMatches(data, start, date) :
       Date.parse(data.forecastEnd) === start + 48 * 3600000 && utcDay(data.lastDate) === date + 6 * 86400000);
 }
 
-function checkedForecastCoverage({ fieldCoverage, event, firstDate, lastDate, todayDate, remainingHoursToday, dailyCount }) {
-  if (fieldCoverage === undefined) return; // Older servers make no field-level promise.
+function checkedForecastCoverage({ fieldCoverage, event, firstDate, lastDate, todayDate, remainingHoursToday, dailyCount, hourlyCount }) {
+  if (fieldCoverage === undefined && !hourlyCount) return; // Older servers make no field-level promise.
   const counts = (fields, hours) => {
     const entries = ["tempC", "windKph", "precipPct", "dewPointC", "humidityPct", "pressureHpa",
       "windDeg", "gustKph", "cloudPct", "precipMm", "weatherCode", "condition"].map(field => {
@@ -2702,9 +2713,10 @@ function checkedForecastCoverage({ fieldCoverage, event, firstDate, lastDate, to
   };
   if (!event && fieldCoverage?.eventHourly !== undefined) throw new Error("Unexpected event coverage.");
   if (dailyCount && fieldCoverage?.hourly !== undefined) throw new Error("Unexpected hourly coverage.");
+  if (hourlyCount && fieldCoverage?.daily !== undefined) throw new Error("Unexpected daily coverage.");
   return {
-    ...(!dailyCount && { hourly: counts(fieldCoverage?.hourly, 48) }),
-    daily: { totalPrecipMm: dates("totalPrecipMm"), maxGustKph: dates("maxGustKph") },
+    ...(!dailyCount && { hourly: counts(fieldCoverage?.hourly, hourlyCount ?? 48) }),
+    ...(!hourlyCount && { daily: { totalPrecipMm: dates("totalPrecipMm"), maxGustKph: dates("maxGustKph") } }),
     ...(event && { eventHourly: counts(fieldCoverage.eventHourly, event.hours) }),
   };
 }
@@ -2720,14 +2732,15 @@ export function checkWeatherPreview(preview, endpoint) {
   if (endpoint?.searchParams.get("requireWindow") === "1" && !(preview?.event?.matches ?? preview?.windowCount)) {
     throw new Error("No matching weather window. No payment attempted.");
   }
-  const compact = preview?.dailyCount !== undefined;
+  const daily = preview?.dailyCount !== undefined;
+  const hourly = preview?.hourlyCount !== undefined;
   if (!preview?.station?.id || !Number.isFinite(preview.station.distanceKm) || preview.station.distanceKm > 50 ||
-      !Number.isFinite(preview.currentHour?.tempC) || preview.offer?.hours !== (compact ? 0 : 48) ||
-      preview.offer?.days !== (compact ? preview.dailyCount : 7) || !isHash(preview.edition) ||
-      (compact ? preview.windowCount !== undefined || preview.event !== undefined :
+      !Number.isFinite(preview.currentHour?.tempC) || preview.offer?.hours !== (daily ? 0 : preview.hourlyCount ?? 48) ||
+      preview.offer?.days !== (hourly ? 0 : preview.dailyCount ?? 7) || !isHash(preview.edition) ||
+      (daily ? preview.windowCount !== undefined || preview.event !== undefined :
         !Number.isSafeInteger(preview.windowCount) || preview.windowCount < 0) ||
-      !forecastSpanMatches(preview) || Date.parse(preview.todayDate + "T00:00:00Z") !== Date.parse(preview.firstDate) - 86400000) {
-    throw new Error(compact ? "No usable daily forecast." : "No usable 48-hour weather forecast.");
+      !forecastSpanMatches(preview) || (!hourly && Date.parse(preview.todayDate + "T00:00:00Z") !== Date.parse(preview.firstDate) - 86400000)) {
+    throw new Error(daily ? "No usable daily forecast." : hourly ? "No usable hourly forecast." : "No usable 48-hour weather forecast.");
   }
   const fieldCoverage = checkedForecastCoverage(preview);
   if (!endpoint) return;
@@ -2754,6 +2767,8 @@ export function checkWeatherPreview(preview, endpoint) {
 export function verifyWeather(body, expected) {
   if (!isHash(expected) || body?.edition !== expected) return false;
   const { edition, ...data } = body;
+  const hourlyOnly = data.hourlyCount !== undefined;
+  if (hourlyOnly && !forecastSpanMatches(data)) return false;
   if (data.dailyCount !== undefined) {
     if (!forecastSpanMatches(data) || !Array.isArray(data.daily) || data.daily.length !== data.dailyCount ||
         ["windowCount", "windows", "hourly", "event", "remainingToday"].some(k => Object.hasOwn(data, k))) return false;
@@ -2778,13 +2793,15 @@ export function verifyWeather(body, expected) {
     h.precipPct <= limits.maxPrecipPct && h.windKph <= limits.maxWindKph &&
     (limits.minTempC === null || h.tempC >= limits.minTempC) &&
     (limits.maxTempC === null || h.tempC <= limits.maxTempC) && allowed(h);
-  if (limits?.localHours) {
-    if (!Array.isArray(data.hourly) || data.hourly.length !== 48 || !Array.isArray(data.windows) ||
-        !Number.isInteger(limits.durationHours) || limits.durationHours < 1 || limits.durationHours > 48) return false;
+  const count = data.hourlyCount ?? 48;
+  if (hourlyOnly || limits?.localHours) {
+    if (!Array.isArray(data.hourly) || data.hourly.length !== count || !Array.isArray(data.windows) ||
+        !Number.isInteger(limits?.durationHours) || limits.durationHours < 1 || limits.durationHours > 48) return false;
+    if (hourlyOnly && !data.hourly.every(h => [h?.precipPct, h?.windKph, h?.tempC].every(Number.isFinite))) return false;
     const runs = [];
     let hours = 0;
-    for (let i = 0; i <= 48; i++) {
-      if (i < 48 && matches(data.hourly[i])) { hours++; continue; }
+    for (let i = 0; i <= count; i++) {
+      if (i < count && matches(data.hourly[i])) { hours++; continue; }
       if (hours >= limits.durationHours) runs.push([i - hours, i, hours]);
       hours = 0;
     }
@@ -2802,7 +2819,7 @@ export function verifyWeather(body, expected) {
         e.matches !== e.hourly.every(h => h.matches)) return false;
   }
   return Array.isArray(data.windows) && data.windowCount === data.windows.length &&
-    data.hourly?.length === 48 && data.daily?.length === 7 && sha256(JSON.stringify(data)) === edition;
+    data.hourly?.length === count && (hourlyOnly || data.daily?.length === 7) && sha256(JSON.stringify(data)) === edition;
 }
 
 const weatherReadUsage = "Use read weather --receipt <file> --request-sha256 <approved digest> " +
@@ -2832,17 +2849,19 @@ export function readWeather(receipt, { expectedRequestSha256, trustedKey, hours,
   }
   if (date !== undefined) {
     const partial = body.remainingToday?.date === date;
-    const day = partial ? body.remainingToday : body.daily.find(row => row.date === date);
+    const day = partial ? body.remainingToday : body.daily?.find(row => row.date === date);
     if (!day) throw Error("Date outside saved coverage. Use the forecast's local date (YYYY-MM-DD).");
     return { ...base, dailyBasis, partial, day };
   }
   const hourly = hours !== undefined;
   const rows = hourly ? body.hourly : body.daily;
-  if (!rows) throw Error("The saved daily forecast does not include hourly data.");
+  if (!rows) throw Error(hourly ? "The saved daily forecast does not include hourly data." :
+    "The saved hourly forecast does not include daily data.");
   const count = hourly ? hours : days;
   const start = offset === undefined ? 0 : offset;
   if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(count) || count < 1 ||
-      start + count > rows.length) throw Error("Requested range exceeds 48 full hours or seven full days, or is invalid.");
+      start + count > rows.length) throw Error("Requested range exceeds saved coverage (" + rows.length +
+        (hourly ? " full hours" : " full days") + ") or is invalid.");
   const selected = rows.slice(start, start + count);
   if (!hourly) return { ...base, dailyBasis, offset: start, daily: selected };
   return { ...base, offset: start, start: start ? rows[start - 1].end : body.forecastStart,
@@ -2985,7 +3004,8 @@ export function checkPaymentResource(expected, paymentRequired, mcp = false) {
     const type = key === "maxResultBytes" ? "integer" : mcp && key === "includeSource" ? "boolean" : "string";
     const value = type === "integer" ? Number(raw) : type === "boolean" ? raw === "1" : raw;
     if (advertisesOption(schema?.properties?.[key], type, value)) continue;
-    const reason = key === "days" ? "daily forecasts" : key === "maxResultBytes" ? key :
+    const reason = key === "hours" && expected.pathname === PRODUCTS.weather.path ? "hourly forecasts" :
+      key === "days" ? "daily forecasts" : key === "maxResultBytes" ? key :
       key === "evidence" ? "pricing evidence checks" : key === "productSha256" ? "product offer checks" :
       key.endsWith("Sha256") ? "the required change checks" : "a requested option";
     throw new Error("Quote does not advertise " + reason + ". No payment attempted.");
@@ -3204,7 +3224,7 @@ export function purchaseSummary(action, receipt, receiptPath) {
   if (action !== "weather") throw Error("Unsupported receipt summary.");
   const { edition, issuedAt, forecastStart, forecastEnd, dailyTimezone, firstDate, lastDate } = receipt.body;
   return { receiptFile: receiptPath, status: receipt.status, edition, issuedAt, forecastStart, forecastEnd,
-    dailyTimezone, firstDate, lastDate };
+    dailyTimezone, ...(receipt.body.hourlyCount ? { hourlyCount: receipt.body.hourlyCount } : { firstDate, lastDate }) };
 }
 
 // A signed request can settle even when the response never reaches us. Sync
@@ -3940,7 +3960,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
-  preview|inspect|pay weather --city <name> [--country GB] [--days 1-7 (daily only)] [--localHours 08:00-17:00] [--eventStart <ISO-minute-with-Z-or-offset>] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--requireObservation 1]
+  preview|inspect|pay weather --city <name> [--country GB] [--hours 1-48 (hourly only) | --days 1-7 (daily only)] [--localHours 08:00-17:00] [--eventStart <ISO-minute-with-Z-or-offset>] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--requireObservation 1]
   For multiple matches use a covered place.choices previewPath. US cities: --city "City, ST" --country US.
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --timezone Europe/Tallinn --minTempC 10 --maxTempC 25 --requireWindow 1 --edition <hash>
   inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]

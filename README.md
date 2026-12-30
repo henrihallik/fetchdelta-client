@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.66.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.67.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.66.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.67.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.66.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.67.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.66.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.67.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1371,6 +1371,31 @@ fetchdelta unpack gpu.json history.json
 
 The last command runs offline. Both commands involving files create new owner-only files and refuse overwrites. The receipt contains `body.archive.data` (base64 gzip). The client verifies `archive.sha256` over compressed bytes and `body.edition` over the decoded JSON. JavaScript HTTP buyers can use `receiptPath` and call `decodeGpuArchive(receipt.body)` to obtain the JSON bytes.
 
+## Hourly forecasts only
+
+Use `--hours 1` through `--hours 48` for exactly that many full UTC hours
+starting at the next hour boundary. The current hour is separate and free.
+These checks do not sign or pay:
+
+```sh
+fetchdelta preview weather --lat 59.44 --lon 24.75 --hours 24
+fetchdelta prepare weather --city Tallinn --country EE --hours 12
+fetchdelta-mcp prepare weather --city Tallinn --country EE --hours 12
+```
+
+In the preview, check `hourlyCount`, `forecastStart`, `forecastEnd` and
+`offer.hours`. In either preparation, require `weather.hours` to match
+the requested count and `weather.days` to be zero. For precipitation amounts
+check `weather.fieldCoverage.hourly.precipMm === weather.hours`.
+The 0.005 USDC delivery includes `hourly` rows and matching `windows` only
+within that period. No daily summaries or `windowDates`. Don't combine
+`--hours` with `--days` or `--eventStart`.
+
+`--durationHours` sets the minimum window length, not the forecast length.
+With `--requireWindow 1` the default two-hour minimum cannot fit a one-hour
+forecast. A missed window suppresses the offer. Keep the approved edition
+pinned. Use the same [offline reader](#read-a-saved-forecast) after delivery.
+
 ## Daily forecasts only
 
 For exactly 1-7 daily summaries starting **tomorrow**, use `--days`.
@@ -1388,7 +1413,7 @@ to UTC. A compact delivery costs the same 0.005 USDC and includes exactly
 `dailyCount` records in `daily`. There is no `hourly`, `remainingToday`,
 `windowCount` or `windows` section. Use `windowDates` in the preview for
 date-specific matches. Do not combine with `--eventStart` or `--requireWindow`.
-Omit `--days` for the full 48-hour and 7-day report instead.
+Omit both `--days` and `--hours` for the full 48-hour and 7-day report instead.
 
 ## Read a saved forecast
 
@@ -1446,7 +1471,7 @@ are elapsed hours, even across a clock change. It is not a daylight filter.
 npx --no-install fetchdelta preview weather --city Tallinn --localHours 08:00-17:00 --requireWindow 1
 ```
 
-For scheduling, [preview with a match required](https://fetchdelta.com/api/weather/preview?city=Tallinn&durationHours=3&requireWindow=1). `windowCount` is the number of contiguous qualifying runs within the next 48 full hours. Stop for free if the count is enough. Without `eventStart`, `requireWindow=1` and zero matches suppress the offer and prevent settlement (422). Omit the guard for a full forecast regardless of matches.
+For scheduling, [preview with a match required](https://fetchdelta.com/api/weather/preview?city=Tallinn&durationHours=3&requireWindow=1). `windowCount` is the number of contiguous qualifying runs within the requested hours (default: 48 full hours). Stop for free if the count is enough. Without `eventStart`, `requireWindow=1` and zero matches suppress the offer and prevent settlement (422). Omit the guard for a full forecast regardless of matches.
 
 ```sh
 npx --no-install fetchdelta preview weather --city Tallinn --durationHours 3 --requireWindow 1
@@ -1503,7 +1528,7 @@ selected and reformatted by FetchDelta.
 
 Default forecasts are not observations or warnings. The station must be within 50 km, the model issue under 12 hours old. Temperature and sustained wind refer to the end of each UTC hour. Precipitation and peak gust refer to the preceding hour. Missing optional fields are null. Based on [Deutscher Wetterdienst MOSMIX](https://opendata.dwd.de/weather/local_forecasts/mos/MOSMIX_L/) and [GeoNames](https://www.geonames.org/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Station selection, unit conversion and intervals by FetchDelta. Preserve the provenance if sharing.
 
-Check `remainingHoursToday`, `firstDate`, `lastDate` and `dailyTimezone` for free before paying. Skip the purchase for today alone when no full hours remain. The full forecast (no `--days` selection) includes:
+Check `remainingHoursToday`, `firstDate`, `lastDate` and `dailyTimezone` for free before paying. Skip the purchase for today alone when no full hours remain. The full forecast (no `--days` or `--hours` selection) includes:
 
 - `remainingToday`: only the full hours still to come today, or null if none. Not a full-day high or low.
 - `daily`: the next seven dates, each with extrema of hourly forecasts, first UTC times of those extrema (`minTempAt`, `maxTempAt`), peak gust, precipitation total and the longest matching interval (first on ties, otherwise null). The same fields describe the partial day.
