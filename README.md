@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.65.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.66.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.65.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.66.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.65.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.66.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.65.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.66.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -600,6 +600,43 @@ compares against the last good offers. The latest 50 change/error events
 are retained. Not real-time alerts, quantities or historical backfill.
 The two offline audits check the initial offer hashes and signed delivery
 respectively, not subsequent checks or the accuracy of merchant claims.
+
+### Review a Product Watch Offline
+
+Try both outcomes without buying, polling or entering any credentials:
+
+```sh
+curl -fsS https://fetchdelta.com/samples/offers/product-watch.json -o product-watch.json
+npx --no-install fetchdelta read product-watch --sample product-watch.json
+```
+
+In `changed`, B-2 / variant 2 goes from EUR 18 to 15 and the page
+declares InStock. In the **alternative** `incomparable` branch, two
+consecutive checks omit B-2. No replacement price or stock status
+can be inferred. The client does not open any link in the sample.
+
+For your own existing watch, pipe a private poll straight into the reader:
+
+```sh
+npx --no-install fetchdelta poll watch.json | npx --no-install fetchdelta read product-watch --receipt watch.json --status -
+```
+
+Only `poll` uses the network. For offline use, pass `--status poll.json`
+with a saved HTTP or MCP poll result. Each file is limited to 2 MiB.
+Keep both files and output private. Pages use the original order, starting at
+1. Match the exact `sku` and `variant` strings, never their row positions.
+
+- `changedOnLastCheck` compares with the last good check.
+  `sinceActivation` compares with the original declarations. For 18 to 15
+  and back to 18, the last check changed but the net price did not.
+- On a failed or incomparable page, `latest` and both comparisons are null
+  for **every** variant. `consecutiveOmissions` is reported only for an
+  explicitly missing identity. It is not a stock signal.
+- Both clients check consistency between retained changes, identities and
+  the last good offer digest. With a full 50-event window, earlier events
+  may be missing. Polls are unsigned. This cannot prove completeness,
+  freshness, selector state or that a merchant would honor the offer.
+  Audit the signed activation separately. Do not repurchase on errors.
 
 ## Find an LEI by Name
 

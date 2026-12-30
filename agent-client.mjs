@@ -3,8 +3,9 @@ import { lstat, open, readFile, realpath, rename, unlink } from "node:fs/promise
 import { pathToFileURL } from "node:url";
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { gunzipSync } from "node:zlib";
+import { isDeepStrictEqual } from "node:util";
 
-export const CLIENT_VERSION = "0.65.0";
+export const CLIENT_VERSION = "0.66.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -1742,6 +1743,7 @@ export function verifyPublication(page, expected) {
 }
 
 const currencyCode = v => typeof v === "string" && /^[A-Z]{3}$/.test(v);
+const offerAmount = v => typeof v === "string" && /^(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,6})?$/.test(v) && Number(v) > 0;
 const availabilityStates = new Set(["InStock", "OutOfStock", "BackOrder", "Discontinued", "InStoreOnly", "LimitedAvailability",
   "OnlineOnly", "PreOrder", "PreSale", "SoldOut", "Reserved", "MadeToOrder"]);
 const offerFields = ["name", "sku", "variant", "price", "currency", "availability", "priceValidUntil"];
@@ -1761,8 +1763,7 @@ export function verifyProductOffers(page, expected) {
   for (const o of offers) {
     if (!o || Object.keys(o).length !== offerFields.length || !offerFields.every(k => Object.hasOwn(o, k)) ||
         !offerLabel(o.name) || !validIdentity(o, offers.length) || skus.has(o.sku) || variants.has(o.variant) ||
-        typeof o.price !== "string" ||
-        !/^(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,6})?$/.test(o.price) || !Number(o.price) ||
+        !offerAmount(o.price) ||
         !currencyCode(o.currency) || o.currency !== offers[0].currency ||
         (o.availability !== null && !availabilityStates.has(o.availability))) return false;
     const until = o.priceValidUntil;
@@ -3318,19 +3319,144 @@ export function verifyProductWatch({ body, previewProductWatch: pins }) {
     });
 }
 
+const watchOffer = (rows, item) => rows.find(o => o.sku === item?.sku && o.variant === item?.variant);
+const watchTime = v => typeof v === "string" && Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v;
+
+function validOmissions(comparison, offers, failures) {
+  if (comparison === undefined) return true; // Network errors have no comparable declaration.
+  if (comparison?.status !== "incomparable" || comparison.source !== "json-ld" || comparison.baseline !== "stale") return false;
+  const { reason, missing } = comparison;
+  if (reason !== "missing-offers") return missing === undefined && ["currency-changed", "identity-changed"].includes(reason);
+  if (!Array.isArray(missing) || !missing.length || missing.length >= offers.length) return false;
+  const remaining = new Set(offers);
+  return missing.every(m => remaining.delete(watchOffer(offers, m)) && Number.isSafeInteger(m.consecutiveOmissions) &&
+    m.consecutiveOmissions > 0 && m.consecutiveOmissions <= failures);
+}
+
+// Walk each page's changes back from its last good declarations. With 50
+// events retained, the oldest edge may no longer be the activation.
+function validProductHistory(initial, item, row, watch) {
+  const last = row.ok ? row : item.lastGoodProduct;
+  const { url, consecutiveFailures: failures } = item;
+  if (!validWatchProduct(last, url, last?.productSha256) || last.product.name !== initial.product.name ||
+      item.lastCheckedAt !== watch.lastRunAt || item.lastError !== row.error || typeof row.hasChanges !== "boolean" ||
+      !Number.isSafeInteger(failures) || failures < 0 || row.ok !== (failures === 0)) return false;
+  const offers = last.product.offers;
+  const original = initial.product.offers;
+  if (offers.length !== original.length || !offers.every(o => {
+    const first = watchOffer(original, o);
+    return first?.name === o.name && first.currency === o.currency;
+  })) return false;
+  if (row.ok) {
+    if (row.error !== null || item.lastGoodProduct !== undefined || row.comparison !== undefined ||
+        !Array.isArray(row.productChanges) || row.hasChanges !== !!row.productChanges.length) return false;
+  } else if (typeof row.error !== "string" || row.hasChanges || row.product !== undefined || row.productSha256 !== undefined ||
+      row.productChanges !== undefined || !validOmissions(row.comparison, offers, failures)) return false;
+
+  const history = watch.events.filter(e => e.url === url);
+  const latest = history[0];
+  const lastChange = history.findIndex(e => e.type === "changed");
+  if (lastChange >= 0) {
+    if (history[lastChange].at !== item.lastChangedAt) return false;
+  } else if (item.lastChangedAt !== null && watch.events.length < 50) return false;
+  const consecutiveErrors = lastChange < 0 ? history.length : lastChange;
+  if (failures > consecutiveErrors && (lastChange >= 0 || watch.events.length < 50)) return false;
+  if (!row.ok || row.hasChanges) {
+    if (latest?.at !== watch.lastRunAt || latest.type !== (row.ok ? "changed" : "error") ||
+        latest.error !== row.error || !isDeepStrictEqual(latest.productChanges, row.productChanges)) return false;
+  } else if (latest?.at === watch.lastRunAt) return false;
+  const state = offers.map(o => ({ ...o }));
+  for (const event of history) {
+    if (event.type === "error") {
+      if (event.productChanges !== undefined || typeof event.error !== "string") return false;
+      continue;
+    }
+    const changes = event.productChanges;
+    if (event.type !== "changed" || event.error !== null || !Array.isArray(changes) ||
+        !changes.length || changes.length > offers.length) return false;
+    const untouched = new Set(state);
+    for (const change of changes) {
+      const current = watchOffer(state, change);
+      if (!untouched.delete(current) || change.currency !== current.currency ||
+          !offerAmount(change.priceAfter) || Number(change.priceAfter) !== Number(current.price) ||
+          change.availabilityAfter !== current.availability || !offerAmount(change.priceBefore) ||
+          !availabilityStates.has(change.availabilityBefore) ||
+          (Number(change.priceBefore) === Number(current.price) && change.availabilityBefore === current.availability)) return false;
+      current.price = change.priceBefore;
+      current.availability = change.availabilityBefore;
+    }
+  }
+  return watch.events.length === 50 || state.every(o => {
+    const first = watchOffer(original, o);
+    return Number(o.price) === Number(first.price) && o.availability === first.availability;
+  });
+}
+
 export function checkWatchPoll(receipt, status) {
   if (!receipt.previewProductWatch && receipt.body.watch.mode !== "product") return status;
   const { watch } = status || {}, saved = receipt.body.watch;
-  if (!verifyProductWatch(receipt) || watch?.id !== saved.id || watch.mode !== "product" ||
+  if (!verifyProductWatch(receipt) || status?.ok !== true || status.product !== "page-watch-30d" ||
+      !watch || watch.id !== saved.id || watch.mode !== "product" || watch.cadence !== saved.cadence ||
+      watch.createdAt !== saved.createdAt || watch.expiresAt !== saved.expiresAt ||
+      !["active", "expired"].includes(watch.status) || !watchTime(watch.lastRunAt) ||
+      !watchTime(saved.createdAt) || !watchTime(saved.expiresAt) || watch.lastRunAt < saved.createdAt ||
+      watch.lastRun?.checkedAt !== watch.lastRunAt || watch.lastRun.checkedUrls !== saved.urls.length ||
+      !Array.isArray(watch.events) || watch.events.length > 50 ||
+      !watch.events.every((e, i) => saved.urls.includes(e?.url) && watchTime(e.at) &&
+        e.at <= (i ? watch.events[i - 1].at : watch.lastRunAt) && e.at >= saved.createdAt) ||
       !Array.isArray(watch.urls) || watch.urls.length !== saved.urls.length ||
       !Array.isArray(watch.lastResults) || watch.lastResults.length !== saved.urls.length ||
+      watch.lastRun.failedUrls !== watch.lastResults.filter(r => r?.ok === false).length ||
+      watch.lastRun.changedUrls !== watch.lastResults.filter(r => r?.hasChanges === true).length ||
       !saved.urls.every((url, i) => {
         const row = watch.lastResults[i], item = watch.urls[i];
-        if (row?.url !== url || item?.url !== url || typeof row.ok !== "boolean") return false;
-        const result = row.ok ? row : item.lastGoodProduct;
-        return validWatchProduct(result, url, result?.productSha256);
+        return row?.url === url && item?.url === url && typeof row.ok === "boolean" &&
+          validProductHistory(receipt.body.initialResults[i], item, row, watch);
       })) throw new Error("Invalid product watch status. Keep the receipt and do not repurchase.");
   return status;
+}
+
+// Compare the latest declaration to the pinned activation, not to the
+// last event. A failed page has no current offers, including its siblings.
+export function readProductWatch(receipt, status) {
+  if (!receipt || receipt.deliveryError || !receipt.previewProductWatch || !receipt.body?.watch) {
+    throw Error("Missing product watch. Keep the receipt and do not repurchase.");
+  }
+  const { watch } = checkWatchPoll(receipt, status);
+  const pages = receipt.body.initialResults.map((initial, i) => {
+    const row = watch.lastResults[i];
+    const offers = initial.product.offers.map(first => {
+      const { sku, variant, currency } = first;
+      const current = row.ok ? watchOffer(row.product.offers, first) : null;
+      const omitted = watchOffer(row.comparison?.missing ?? [], first);
+      return {
+        sku, variant, currency, activation: { price: first.price, availability: first.availability },
+        latest: current && { price: current.price, availability: current.availability, priceValidUntil: current.priceValidUntil },
+        changedOnLastCheck: row.ok ? !!watchOffer(row.productChanges, first) : null,
+        sinceActivation: current && { priceChanged: Number(current.price) !== Number(first.price),
+          availabilityChanged: current.availability !== first.availability },
+        ...(omitted && { consecutiveOmissions: omitted.consecutiveOmissions }),
+      };
+    });
+    return { page: i + 1, fetchedAt: row.ok ? row.fetchedAt : null, comparable: row.ok,
+      ...(!row.ok && { reason: row.comparison?.reason ?? "check-failed" }), offers };
+  });
+  return { watchStatus: watch.status, checkedAt: watch.lastRunAt, eventWindowFull: watch.events.length === 50,
+    pages, note: "Offline consistency only. Poll results are unsigned. Page declarations at fetch time, not live stock or selector checks. Null means unknown. Do not act on omissions." };
+}
+
+function readProductWatchSample(data) {
+  const body = data?.example_output, input = data?.paid?.example_input;
+  if (data?.sample !== true || data.synthetic !== true || data.tool !== "page-watch-30d" ||
+      !body || !input || !data.example_status || !data.example_incomparable ||
+      data.output_sha256 !== sha256(JSON.stringify(body)) ||
+      data.status_sha256 !== sha256(JSON.stringify(data.example_status)) ||
+      data.incomparable_sha256 !== sha256(JSON.stringify(data.example_incomparable))) {
+    throw Error("Expected the complete synthetic product-watch example.");
+  }
+  const receipt = { body, previewProductWatch: [input] };
+  return { sample: true, changed: readProductWatch(receipt, data.example_status),
+    incomparable: readProductWatch(receipt, data.example_incomparable) };
 }
 
 export async function finishPurchase(endpoint, receipt, file, deliveryError, expectedComparison, qaPin, authorization = file?.authorization) {
@@ -3797,6 +3923,8 @@ export async function main(argv = process.argv.slice(2)) {
   audit publication --receipt <pinned-resolve-receipt> --publication-sha256 <approved digest> (offline)
   audit product-offers --receipt <pinned-resolve-receipt> (offline, page-declared prices only)
   audit product-watch --receipt <private-watch-receipt> (offline, initial offers only)
+  read product-watch --receipt <private-watch-receipt> --status <poll.json | -> (offline)
+  read product-watch --sample <product-watch.json> (offline, two synthetic outcomes)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
   read page --receipt <file> --url <requested-url> [--start N] [--chars N] [--find <literal>] [--sample] (offline)
   read table --receipt <file> --url <requested-url> --table N [--start N] [--rows N] [--column N] [--sample] (offline)
@@ -4085,6 +4213,22 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
         throw new Error("Seller report does not match the saved preview. Do not repurchase.");
       }
       console.log(JSON.stringify({ matchesSavedPreview: true, service: previewSeller.service, edition: previewSeller.edition }));
+      return;
+    }
+    if (mode === "read" && action === "product-watch") {
+      const sample = args.length === 2 && args[0] === "--sample";
+      if ((!sample && (args.length !== 4 || args[0] !== "--receipt" || args[2] !== "--status" || !args[3])) ||
+          !args[1] || args[1] === "-") {
+        throw Error("Use read product-watch --receipt <file> --status <file | -> or read product-watch --sample <file>.");
+      }
+      const read = async path => {
+        const bytes = await readLocalInput(path, 2 * 1024 * 1024, "Expected one file up to 2 MiB.", "Pipe one poll result to --status -.");
+        try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+        catch { throw Error("Invalid watch JSON. Keep the receipt and do not repurchase."); }
+      };
+      const receipt = await read(args[1]);
+      const review = sample ? readProductWatchSample(receipt) : readProductWatch(receipt, await read(args[3]));
+      console.log(JSON.stringify(review, null, 2));
       return;
     }
     if (mode === "audit" && action === "product-watch") {
