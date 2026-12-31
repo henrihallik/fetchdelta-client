@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.67.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.68.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.67.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.68.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.67.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.68.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.67.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.68.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1370,6 +1370,28 @@ fetchdelta unpack gpu.json history.json
 ```
 
 The last command runs offline. Both commands involving files create new owner-only files and refuse overwrites. The receipt contains `body.archive.data` (base64 gzip). The client verifies `archive.sha256` over compressed bytes and `body.edition` over the decoded JSON. JavaScript HTTP buyers can use `receiptPath` and call `decodeGpuArchive(receipt.body)` to obtain the JSON bytes.
+
+## Weather units
+
+Starting in 0.68.0, request `--units imperial` (HTTP: `units=imperial`)
+for Fahrenheit, mph and inches alongside the original metric values.
+No wallet is needed for either preview:
+
+```sh
+fetchdelta preview weather --city Tallinn --country EE --hours 12 --units imperial
+fetchdelta-mcp preview weather --city Tallinn --country EE --hours 12 --units imperial
+```
+
+Check `units`, `currentHour.tempF` and `currentHour.windMph` first. The free
+current hour is a forecast, not an observation. Keep the units and edition
+from the offer. The report adds fields like `dewPointF`, `gustMph`,
+`precipIn`, `minTempF`, `maxTempF`, `maxWindMph`, `maxGustMph` and
+`totalPrecipIn` where applicable. Missing values stay null. Totals are
+converted after aggregation. Temperature and speed use one decimal,
+inches three. Limits are always `minTempC`, `maxTempC`, `maxWindKph`
+and `maxPrecipPct` in the same units as before. Omit `--units` for the
+original metric response, or pass `--units metric` to label it explicitly.
+The price is unchanged at 0.005 USDC.
 
 ## Hourly forecasts only
 

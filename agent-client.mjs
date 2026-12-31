@@ -5,7 +5,7 @@ import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "no
 import { gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 
-export const CLIENT_VERSION = "0.67.0";
+export const CLIENT_VERSION = "0.68.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -97,7 +97,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
     return endpoint;
   }
   if (action === "weather") {
-    const allowed = ["city", "country", "lat", "lon", "station", "days", "hours", "timezone", "localHours", "maxPrecipPct", "maxWindKph", "minTempC", "maxTempC", "durationHours", "eventStart", "requireWindow", "requireObservation", "edition"];
+    const allowed = ["city", "country", "lat", "lon", "station", "days", "hours", "units", "timezone", "localHours", "maxPrecipPct", "maxWindKph", "minTempC", "maxTempC", "durationHours", "eventStart", "requireWindow", "requireObservation", "edition"];
     if (!Array.isArray(urls) || urls.length % 2) throw new Error("Weather requires named options.");
     const q = endpoint.searchParams;
     for (let i = 0; i < urls.length; i += 2) {
@@ -105,6 +105,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
       if (!urls[i].startsWith("--") || !allowed.includes(key) || q.has(key) || !String(urls[i + 1]).trim() ||
           (key === "edition" && !isHash(urls[i + 1])) || (["requireWindow", "requireObservation"].includes(key) && String(urls[i + 1]) !== "1") ||
           (key === "eventStart" && !validEventTime(urls[i + 1])) ||
+          (key === "units" && !["metric", "imperial"].includes(urls[i + 1])) ||
           (key === "timezone" && !validDailyZone(urls[i + 1]))) {
         throw new Error("Invalid or repeated weather option.");
       }
@@ -2637,6 +2638,7 @@ function observationMatches(data, endpoint, preview) {
 
 function forecastLimitsMatch(data, endpoint) {
   const q = endpoint.searchParams;
+  if (data?.units !== (q.get("units") ?? undefined)) return false;
   if (data?.dailyCount !== (q.has("days") ? Number(q.get("days")) : undefined)) return false;
   if (data?.hourlyCount !== (q.has("hours") ? Number(q.get("hours")) : undefined)) return false;
   if (data?.limits?.localHours !== (q.get("localHours") ?? undefined) ||
@@ -2721,12 +2723,44 @@ function checkedForecastCoverage({ fieldCoverage, event, firstDate, lastDate, to
   };
 }
 
+function weatherUnitsMatch(data, preview = false) {
+  if (!data || ![undefined, "metric", "imperial"].includes(data.units)) return false;
+  const fahrenheit = c => Number((c * 1.8 + 32).toFixed(1));
+  const mph = kph => Number((kph / 1.609344).toFixed(1));
+  const inches = mm => Number((mm / 25.4).toFixed(3));
+  const same = (obj, metric, imperial, convert) => data.units !== "imperial" ? !Object.hasOwn(obj, imperial) :
+    obj[metric] === null ? obj[imperial] === null :
+    Number.isFinite(obj[metric]) && obj[imperial] === convert(obj[metric]);
+  const measurement = r => r && same(r, "tempC", "tempF", fahrenheit) && same(r, "windKph", "windMph", mph);
+  const hour = r => measurement(r) && same(r, "dewPointC", "dewPointF", fahrenheit) &&
+    same(r, "gustKph", "gustMph", mph) && same(r, "precipMm", "precipIn", inches);
+  const window = r => r && same(r, "minTempC", "minTempF", fahrenheit) &&
+    same(r, "maxTempC", "maxTempF", fahrenheit) && same(r, "maxWindKph", "maxWindMph", mph);
+  const summary = r => window(r) && same(r, "maxGustKph", "maxGustMph", mph) &&
+    same(r, "totalPrecipMm", "totalPrecipIn", inches);
+  if (!hour(data.currentHour)) return false;
+  if (preview) {
+    if (!data.observation) return true;
+    const fields = data.observation.fields;
+    const imperial = data.units === "imperial";
+    return Array.isArray(fields) && fields.includes("tempF") === imperial &&
+      fields.includes("windMph") === (imperial && fields.includes("windKph"));
+  }
+  return (!data.hourly || Array.isArray(data.hourly) && data.hourly.every(hour)) &&
+    (!data.windows || Array.isArray(data.windows) && data.windows.every(window)) &&
+    (!data.daily || Array.isArray(data.daily) && data.daily.every(summary)) &&
+    (!data.remainingToday || summary(data.remainingToday)) &&
+    (!data.event || summary(data.event) && Array.isArray(data.event.hourly) && data.event.hourly.every(hour)) &&
+    (!data.observation || measurement(data.observation.measurements));
+}
+
 export function checkWeatherPreview(preview, endpoint) {
   if (preview?.place?.kind === "station" && preview.place.matches > 1) {
     throw new Error("Multiple station matches. Preview the intended DWD station ID from place.choices before payment.");
   }
   if (preview?.place?.matches > 1) throw new Error("Multiple city matches. Preview the intended place.choices entry with --country, US state, coordinates or --station before payment.");
   if (endpoint && !forecastLocationMatches(preview, endpoint)) throw new Error("Station, location or daily time zone does not match the request.");
+  if (!weatherUnitsMatch(preview, true)) throw new Error("Invalid weather unit conversion. No payment attempted.");
   if (endpoint && !observationMatches(preview, endpoint, true)) throw new Error("Missing, stale or mismatched station observation. No payment attempted.");
   if (endpoint && !forecastLimitsMatch(preview, endpoint)) throw new Error("Event or forecast limit does not match the request.");
   if (endpoint?.searchParams.get("requireWindow") === "1" && !(preview?.event?.matches ?? preview?.windowCount)) {
@@ -2758,6 +2792,7 @@ export function checkWeatherPreview(preview, endpoint) {
   const { station, place, issuedAt, settleBefore, edition, forecastStart, forecastEnd, dailyTimezone,
     todayDate, remainingHoursToday, firstDate, lastDate, limits, windowCount, event, observation, offer } = preview;
   return { station, place, issuedAt, settleBefore, edition, forecastStart, forecastEnd, hours: offer.hours,
+    ...(preview.units && { units: preview.units }),
     dailyTimezone, todayDate, remainingHoursToday, firstDate, lastDate, days: offer.days, limits, windowCount,
     ...(fieldCoverage && { fieldCoverage }),
     ...(event && { event }), ...(observation && { observation: { station: observation.station,
@@ -2765,7 +2800,7 @@ export function checkWeatherPreview(preview, endpoint) {
 }
 
 export function verifyWeather(body, expected) {
-  if (!isHash(expected) || body?.edition !== expected) return false;
+  if (!isHash(expected) || body?.edition !== expected || !weatherUnitsMatch(body)) return false;
   const { edition, ...data } = body;
   const hourlyOnly = data.hourlyCount !== undefined;
   if (hourlyOnly && !forecastSpanMatches(data)) return false;
@@ -2838,11 +2873,13 @@ export function readWeather(receipt, { expectedRequestSha256, trustedKey, hours,
   }
   const { station, place, issuedAt, edition, dailyTimezone, limits, timing, provenance, dailyBasis } = body;
   const base = { savedForecast: true, freshnessChecked: false, requestSha256: proof.requestSha256,
+    ...(body.units && { units: body.units }),
     edition, issuedAt, station, place, dailyTimezone, limits, timing, provenance };
   if (section) {
     if (body[section] == null) throw Error("The saved forecast does not include that section.");
     if (section === "observation") {
       return { savedObservation: true, freshnessChecked: false, requestSha256: proof.requestSha256,
+        ...(body.units && { units: body.units }),
         edition, place, observation: body.observation };
     }
     return { ...base, [section]: body[section] };
@@ -3960,7 +3997,7 @@ export async function main(argv = process.argv.slice(2)) {
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
-  preview|inspect|pay weather --city <name> [--country GB] [--hours 1-48 (hourly only) | --days 1-7 (daily only)] [--localHours 08:00-17:00] [--eventStart <ISO-minute-with-Z-or-offset>] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--requireObservation 1]
+  preview|inspect|pay weather --city <name> [--country GB] [--units metric|imperial] [--hours 1-48 (hourly only) | --days 1-7 (daily only)] [--localHours 08:00-17:00] [--eventStart <ISO-minute-with-Z-or-offset>] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--requireObservation 1]
   For multiple matches use a covered place.choices previewPath. US cities: --city "City, ST" --country US.
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --timezone Europe/Tallinn --minTempC 10 --maxTempC 25 --requireWindow 1 --edition <hash>
   inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]
