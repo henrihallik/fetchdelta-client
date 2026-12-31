@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.69.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.70.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.69.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.70.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.69.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.70.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.69.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.70.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1634,6 +1634,22 @@ With an authorized budget, use `fetchdelta pay x402-scout --category Data --edit
 For HTTP or MCP, add `--receipt market.json` at purchase time to recheck the result offline with `fetchdelta audit market --receipt market.json`. Both clients check the content automatically. With your own wallet, keep the free preview separately: for a category scout, compare the SHA-256 of the entire result with `scoutChecksums[category]` (default `All`). The unpaid `prepare` output calls it `scoutSha256`. For the full report, omit only the top-level `edition` and compare the hash with the preview edition. Use UTF-8 bytes of compact `JSON.stringify` in original key order, without a newline. In both cases the returned edition must match the one requested. This checks consistency, not source accuracy or settlement. Use `audit seller` for service-specific scouts.
 
 Rank uses trailing 30-day USD volume outside the top three paying addresses. Wallet counts may include tests and do not establish distinct customers or revenue. The underlying data has partial facilitator coverage. Data: [x402-list.com](https://x402-list.com/api/v1/services) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), adapted with filtering, ranking and cohort statistics. Retain the report's provenance when sharing it. The data license is separate from the client license.
+
+### Does the quoted price match the listing?
+
+With an existing unpaid x402 v2 challenge, check the **same operation, inputs and unit** against an independent single-request Base USDC price. Do not copy the host or listed amount from the challenge. This is local, even when the market directory is unavailable.
+
+```sh
+npx --no-install fetchdelta inspect seller --host api.example.com --quote quote.json --listed-usdc 0.05
+```
+
+In 0.70.0+, supply the USDC amount as a plain decimal string (e.g. `"0.05"`, up to nine whole and six fractional digits). No float rounding, conversion from USD, network fee estimate or fetching a listing. JavaScript: `inspectSellerQuote(host, quote, { listedUsdc: "0.05" })`. The output separates `matchesListedPrice` from `matchesListedPayout`.
+
+- Exit 0: exact price match when the option was supplied. The offline result still has `matchesListedPayout: null`.
+- Exit 2: different price, including a lower one. Read the JSON, then stop. For a quote of 0.06 and a listing of 0.05, `quotedMicrousdc` is `"60000"`, `listedMicrousdc` is `"50000"` and `quotedMinusListedMicrousdc` is `"10000"`. One USDC is one million units.
+- Exit 1: check failed, for example on malformed input. Do not treat this as a price comparison.
+
+The same flag on `check seller` skips the payout lookup on mismatch. In JavaScript, `await checkSellerQuote(host, quote, fetch, { listedUsdc: "0.05" })` returns the mismatch with `matchesListedPrice: false`, no payout result and no optional report. Stop unless each required check is explicitly true. A price match is not a budget, validation of the requested path, payment approval or proof of service.
 
 ### Does a seller see repeat payers?
 

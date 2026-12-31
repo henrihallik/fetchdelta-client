@@ -5,7 +5,7 @@ import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "no
 import { gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 
-export const CLIENT_VERSION = "0.69.0";
+export const CLIENT_VERSION = "0.70.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -433,9 +433,12 @@ async function readLocalInput(path, limit, limitError, stdinError) {
 const atomicAmount = value => typeof value === "string" && /^[1-9][0-9]{0,77}$/.test(value) && BigInt(value) < (1n << 256n);
 
 // Decode an existing challenge locally. Never contact an endpoint named by the quote.
-function sellerQuote(host, input, { network } = {}) {
+function sellerQuote(host, input, { network, listedUsdc } = {}) {
   if (!isHost(host)) throw new Error("Expected the independent lowercase API hostname.");
   if (network !== undefined && network !== "eip155:8453") throw new Error("Only Base mainnet (eip155:8453) is supported.");
+  if (listedUsdc !== undefined && (typeof listedUsdc !== "string" || !catalogPrice.test(listedUsdc))) {
+    throw new Error("Use a nonnegative --listed-usdc amount with up to nine whole and six decimal digits.");
+  }
   let quote = input;
   if (typeof input === "string") {
     try {
@@ -496,6 +499,13 @@ function sellerQuote(host, input, { network } = {}) {
     network: offer.network, scheme: offer.scheme, quotedMicrousdc: offer.amount,
     offersSha256: sha256(JSON.stringify(tuples)),
   };
+  if (listedUsdc !== undefined) {
+    const listed = paymentUnits(listedUsdc);
+    const delta = BigInt(offer.amount) - listed;
+    summary.listedMicrousdc = String(listed);
+    summary.quotedMinusListedMicrousdc = String(delta);
+    summary.matchesListedPrice = delta === 0n;
+  }
   return { payTo: offer.payTo, summary };
 }
 
@@ -507,6 +517,10 @@ export function inspectSellerQuote(host, input, options) {
 
 export async function checkSellerQuote(host, input, fetchImpl = fetch, options) {
   const { payTo, summary } = sellerQuote(host, input, options);
+  if (summary.matchesListedPrice === false) {
+    return { ...summary, matchesListedPayout: null,
+      note: "Quoted price differs from the supplied listing. Stop. No payout lookup or payment made." };
+  }
   const data = await previewMarket("https://fetchdelta.com", fetchImpl, { host, payTo });
   const { service, from, until, transfers } = data.selection;
   const end = Date.parse(until);
@@ -4031,7 +4045,8 @@ export async function main(argv = process.argv.slice(2)) {
   check acn|abn <digits> (free weekly ASIC company snapshot and unpaid resolve quote)
   audit acn|abn <digits> --receipt <file> --request-sha256 <approved quote digest> (offline)
   preview market [--view repeat | --service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
-  inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453]
+  inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453] [--listed-usdc <amount>]
+    A different price prints JSON and exits 2 before any payout lookup.
     Unpaid JSON or PAYMENT-REQUIRED. Inspect offline; check sends only host to FetchDelta.
   shortlist data-qa --records <directory.json> [--limit 1..10] (T1 only, offline)
   shortlist gpu --hf-mem <estimate.json | -> --hours 24 [--market on_demand|spot] [--area eu|us] [--budgetUsd 50]
@@ -4201,17 +4216,22 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     if ((mode === "check" || mode === "inspect") && action === "seller") {
-      if (args[0] !== "--host" || args[2] !== "--quote" || !args[3] ||
-          !(args.length === 4 || (args.length === 6 && args[4] === "--network" && args[5] === "eip155:8453"))) {
-        throw new Error("Use inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453].");
+      const usage = "Use inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453] [--listed-usdc <amount>].";
+      if (args[0] !== "--host" || !args[1] || args[2] !== "--quote" || !args[3]) throw new Error(usage);
+      const options = {};
+      for (let i = 4; i < args.length; i += 2) {
+        const value = args[i + 1];
+        if (args[i] === "--network" && !options.network && value === "eip155:8453") options.network = value;
+        else if (args[i] === "--listed-usdc" && !options.listedUsdc && value) options.listedUsdc = value;
+        else throw new Error(usage);
       }
       const bytes = await readLocalInput(args[3], QUOTE_FILE_LIMIT,
         "Expected one unpaid quote up to 256 KiB.", "Pipe one unpaid quote to --quote -.");
       const raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      const options = { network: args[5] };
       const summary = mode === "inspect" ? inspectSellerQuote(args[1], raw, options)
         : await checkSellerQuote(args[1], raw, fetch, options);
       console.log(JSON.stringify(summary, null, 2));
+      if (summary.matchesListedPrice === false) process.exitCode = 2;
       return;
     }
     if (mode === "shortlist" && action === "gpu") {
