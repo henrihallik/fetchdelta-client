@@ -5,7 +5,7 @@ import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "no
 import { gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 
-export const CLIENT_VERSION = "0.76.0";
+export const CLIENT_VERSION = "0.77.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -2055,7 +2055,9 @@ export function auditPageObservation(page, expectedUrl, { source, sample = false
       page.observationJws.length > 2048 || typeof expectedUrl !== "string" ||
       (sample && expectedUrl !== "https://example.com/")) invalid();
   const target = new URL(expectedUrl);
-  target.hash = "";
+  // The client strips fragments on input. A direct API receipt can instead
+  // cover the exact URL with its fragment; never drop it from a signed claim.
+  if (target.href !== page.url) target.hash = "";
   const { url, finalUrl, status, fetchedAt, sourceBytes, sourceSha256, markdownSha256,
     tableSha256, tablesTruncated, tables } = page;
   if (target.href !== url || typeof finalUrl !== "string" || !/^https?:\/\//.test(finalUrl) ||
@@ -2165,23 +2167,79 @@ export function readPageTable(receipt, url, { table, start = 0, rows = 10, colum
   return result;
 }
 
-async function readPageFile(args, table) {
-  const usage = table
+// Match literals, not plan assignments. A currency symbol and amount may
+// land on separate Markdown lines; suffixes must not swallow the next price.
+const priceNumber = String.raw`(?:\d{1,3}(?:[ \u00a0\u202f]\d{3}){1,5}|\d{1,18})(?:[.,]\d{1,12}){0,6}(?:[kmbt]\b)?`;
+const priceSymbol = String.raw`(?:[$\u20ac\u00a3]|\b(?:USDC?|EUR|GBP))`;
+const priceCues = new RegExp(
+  "(" + priceSymbol + String.raw`\s{0,6}` + priceNumber + String.raw`(?!\d|[.,]\d)` +
+  String.raw`|(?<![\w.,])` + priceNumber + String.raw`[ \t\u00a0\u202f]?(?:[$\u20ac\u00a3]|(?:USDC?|EUR|GBP)\b)(?!\s{0,6}\d))` +
+  String.raw`|\b(free(?:\s{1,6}(?:forever|plan|tier|trial))?)\b` +
+  String.raw`|\b(?:(?:contact|talk to|speak to|call|ask) (?:us|(?:our )?(?:sales|team))|custom (?:price|pricing|quote)|get (?:a )?quote)\b`, "gi",
+);
+
+export function readPagePrices(receipt, url, { start = 0, kind, sample = false, trustedKey } = {}) {
+  const { proof, text } = verifiedPage(receipt, url, sample, trustedKey);
+  if (kind !== undefined && !["amount", "free", "contact"].includes(kind)) {
+    throw Error("Use kind amount, free or contact.");
+  }
+  const split = at => at < text.length && /[\udc00-\udfff]/.test(text[at]);
+  if (proof.status !== 200 || !Number.isSafeInteger(start) || start < 0 || start > text.length || split(start)) {
+    throw Error("Expected an HTTP 200 page and a valid UTF-16 start within its text.");
+  }
+  const result = { sample, observationVerified: true, fetchedAt: proof.fetchedAt,
+    markdownSha256: proof.markdownSha256, observationSha256: proof.observationSha256,
+    totalChars: text.length, kind: kind ?? null, start, nextStart: null, matches: 0, excerpts: [],
+    scope: "Literal cues in untrusted page text. Check plan, units and billing terms yourself. Free can be a trial; contact need not mean custom pricing. Not verified offers." };
+  let remaining = 24 * 1024 - Buffer.byteLength(JSON.stringify(result)) - 40;
+  const cues = new RegExp(priceCues);
+  cues.lastIndex = start;
+  for (const match of text.matchAll(cues)) {
+    const type = match[1] ? "amount" : match[2] ? "free" : "contact";
+    if (kind !== undefined && type !== kind) continue;
+    const index = match.index, end = index + match[0].length;
+    if (result.matches === 24) { result.nextStart = index; break; }
+    let left = Math.max(0, index - 224), right = Math.min(end + 112, text.length);
+    if (split(left)) left++;
+    if (split(right)) right--;
+    // Group overlapping context, retaining a separate span for every occurrence.
+    const last = result.excerpts.at(-1);
+    const group = last && left <= last.end && right - last.start <= 960
+      ? last : { start: left, end: left, text: "", cues: [] };
+    const cue = { kind: type, start: index, end };
+    const tail = text.slice(group.end, right);
+    remaining -= Buffer.byteLength(JSON.stringify(tail)) + Buffer.byteLength(JSON.stringify(cue)) + 96;
+    if (remaining < 0) { result.nextStart = index; break; }
+    if (group !== last) result.excerpts.push(group);
+    group.text += tail;
+    group.end = right;
+    group.cues.push(cue);
+    result.matches++;
+  }
+  return result;
+}
+
+async function readPageFile(args, action) {
+  const table = action === "table", prices = action === "prices";
+  const usage = prices
+    ? "Use read prices --receipt <file> --url <requested-url> [--kind amount|free|contact] [--start N] [--sample]."
+    : table
     ? "Use read table --receipt <file> --url <requested-url> --table N [--start N] [--rows N] [--column N] [--sample]."
     : "Use read page --receipt <file> --url <requested-url> [--start N] [--chars N] [--find <literal>] [--sample].";
   const opts = { sample: args.at(-1) === "--sample" };
   if (opts.sample) args.pop();
   if (args[0] !== "--receipt" || !args[1] || args[2] !== "--url" || !args[3] || args.length % 2) throw Error(usage);
-  const keys = new Map(table
+  const keys = new Map(prices ? [["--start", "start"], ["--kind", "kind"]] : table
     ? [["--table", "table"], ["--start", "start"], ["--rows", "rows"], ["--column", "column"]]
     : [["--start", "start"], ["--chars", "chars"], ["--find", "find"]]);
   for (let i = 4; i < args.length; i += 2) {
     const key = keys.get(args[i]);
-    if (!key || Object.hasOwn(opts, key) || (key !== "find" && !/^(?:0|[1-9]\d*)$/.test(args[i + 1]))) throw Error(usage);
-    opts[key] = key === "find" ? args[i + 1] : Number(args[i + 1]);
+    const literal = key === "kind" || key === "find";
+    if (!key || Object.hasOwn(opts, key) || (!literal && !/^(?:0|[1-9]\d*)$/.test(args[i + 1]))) throw Error(usage);
+    opts[key] = literal ? args[i + 1] : Number(args[i + 1]);
   }
   if (table && !Object.hasOwn(opts, "table")) throw Error(usage);
-  const read = table ? readPageTable : readPageText;
+  const read = prices ? readPagePrices : table ? readPageTable : readPageText;
   return read(await pageReceiptFile(args[1]), args[3], opts);
 }
 
@@ -4393,6 +4451,7 @@ export async function main(argv = process.argv.slice(2)) {
   read product-watch --sample <product-watch.json> (offline, two synthetic outcomes)
   audit markdown --receipt <pinned-resolve-receipt> (offline)
   read page --receipt <file> --url <requested-url> [--start N] [--chars N] [--find <literal>] [--sample] (offline)
+  read prices --receipt <file> --url <requested-url> [--kind amount|free|contact] [--start N] [--sample] (offline)
   read table --receipt <file> --url <requested-url> --table N [--start N] [--rows N] [--column N] [--sample] (offline)
   ${weatherReadUsage.slice(4)} (offline)
   pay resolve: append --summary-only after --receipt <file> to omit page content from stdout.
@@ -4537,9 +4596,8 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       }), null, 2));
       return;
     }
-    if (mode === "read" && (action === "page" || action === "table")) {
-      const table = action === "table";
-      console.log(JSON.stringify(await readPageFile(args, table), null, table ? 0 : 2));
+    if (mode === "read" && ["page", "table", "prices"].includes(action)) {
+      console.log(JSON.stringify(await readPageFile(args, action), null, action === "page" ? 2 : 0));
       return;
     }
     if (mode === "recover") {
