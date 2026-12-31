@@ -5,7 +5,7 @@ import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "no
 import { gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 
-export const CLIENT_VERSION = "0.70.0";
+export const CLIENT_VERSION = "0.71.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -3177,10 +3177,19 @@ function checkAuthorization(endpoint, paymentRequired, offer, mcp) {
 const AUTH_USED = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5";
 const TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
+// A local approval identifies the job. The on-chain nonce identifies the attempt.
+function matchesApproval(authorization, expectedRequestSha256) {
+  return expectedRequestSha256 === undefined ||
+    (isHash(expectedRequestSha256) && authorization?.requestSha256 === expectedRequestSha256);
+}
+
 // Reconcile a locally supplied RPC receipt. Matching event bytes cannot
 // establish that the node is trustworthy, the block is final or delivery worked.
-export function matchPaymentReceipt(attempt, rpc) {
+export function matchPaymentReceipt(attempt, rpc, { expectedRequestSha256 } = {}) {
   const a = attempt?.authorization;
+  if (!matchesApproval(a, expectedRequestSha256)) {
+    throw Error("Checkpoint does not match the approved request. Outcome unknown; do not retry.");
+  }
   const tx = rpc?.jsonrpc === "2.0" && !rpc.error ? rpc.result : rpc;
   const lower = s => typeof s === "string" ? s.toLowerCase() : "";
   const hash = s => /^0x[0-9a-f]{64}$/.test(lower(s));
@@ -3209,7 +3218,8 @@ export function matchPaymentReceipt(attempt, rpc) {
   const transfer = tx.logs.filter(log => quantity(log?.logIndex) && BigInt(log.logIndex) === next);
   if (transfer.length !== 1 || !event(transfer[0], TRANSFER, topic(a.to),
     "0x" + BigInt(a.value).toString(16).padStart(64, "0"))) mismatch();
-  return { matched: true, network: a.network, transaction: tx.transactionHash, blockHash: tx.blockHash,
+  return { matched: true, ...(expectedRequestSha256 !== undefined && { requestCompared: true }),
+    network: a.network, transaction: tx.transactionHash, blockHash: tx.blockHash,
     blockNumber: tx.blockNumber, amount: a.value, finalityChecked: false, deliveryChecked: false };
 }
 
@@ -3950,12 +3960,15 @@ function recoveryError(code, reason) {
 
 // Recovery reads one confirmed result, never a quote. Ignore API_BASE_URL,
 // wallet configuration and any destinations supplied by the pending file.
-export async function recoverPurchase(path, output, fetchImpl = fetch) {
+export async function recoverPurchase(path, output, fetchImpl = fetch, { expectedRequestSha256 } = {}) {
   const invalid = () => { throw recoveryError("RECOVERY_INPUT", "Expected a private pending recovery file."); };
   let pending;
   try { pending = JSON.parse(await readBoundedFile(path, checkpointLimit, "Invalid checkpoint.")); }
   catch { invalid(); }
   const { authorization: auth, recovery } = pending || {};
+  if (!matchesApproval(auth, expectedRequestSha256)) {
+    throw recoveryError("RECOVERY_INPUT", "Checkpoint does not match the approved request.");
+  }
   const action = recoverableActions.find(name => PRODUCTS[name].path === auth?.operation);
   const interrupted = pending?.settlement === "unknown" && !pending.payment && !pending.body;
   const damaged = pending?.deliveryError && pending.payment?.success === true;
@@ -4001,6 +4014,7 @@ export async function recoverPurchase(path, output, fetchImpl = fetch) {
     throw recoveryError("RECOVERY_OUTPUT", "Delivery verified but could not be saved. Recover to a new private file.");
   }
   return { recovered: true, paidAgain: false, action, transaction: receipt.payment.transaction, receiptFile: output,
+    ...(expectedRequestSha256 !== undefined && { requestCompared: true }),
     ...(action === "page-watch-30d" && { activation: receipt.body.watch.status,
       ...(receipt.status === 202 && { warning: "Poll privately now. Activation may expire 15 minutes after purchase. Do not repurchase." }) }) };
 }
@@ -4018,6 +4032,12 @@ export async function pollWatch(receipt, baseUrl, fetchImpl = fetch) {
     redirect: "error", signal: AbortSignal.timeout(30000),
   });
   return checkWatchPoll(receipt, await readJsonResponse(response));
+}
+
+function approvalArgs(extra, usage) {
+  if (!extra.length) return {};
+  if (extra.length !== 2 || extra[0] !== "--request-sha256" || !isHash(extra[1])) throw Error(usage);
+  return { expectedRequestSha256: extra[1] };
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -4093,11 +4113,11 @@ export async function main(argv = process.argv.slice(2)) {
   inspect <pricing-snapshot|page-watch-30d> <url> [url...]
   inspect page-watch-30d <url> [url...] --product-sha256 <hash[,hash...]>
   prepare <action> [same arguments as inspect] (unpaid, checked URL and amount)
-  reconcile <private-receipt-file> <rpc-transaction-receipt-file> (offline, no finality check)
+  reconcile <private-receipt-file> <rpc-transaction-receipt-file> [--request-sha256 <approved digest>] (offline, no finality check)
   pay <action> [same arguments as inspect] [--request-sha256 <hash from prepare>] [--receipt <file>] [--recoverable]
   --recoverable (last): GPU, weather, market, pinned resolve, pricing-snapshot or page-watch-30d on FetchDelta Base. Requires --receipt.
   Pages: distinct direct public HTTPS URLs without query strings. Keeps private URLs locally and an encrypted seller copy.
-  recover --receipt <pending-file> --out <new-file> (up to 24h, no wallet or new payment)
+  recover --receipt <pending-file> --out <new-file> [--request-sha256 <approved digest>] (up to 24h, no wallet or new payment)
   poll <receipt-file>
 
 Watch purchases require --receipt. The private token is stored with mode 0600.
@@ -4199,20 +4219,23 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       return;
     }
     if (mode === "recover") {
-      if (action !== "--receipt" || args.length !== 3 || args[1] !== "--out" || !args[0] || !args[2]) {
-        throw Error("Use recover --receipt <pending-file> --out <new-file>.");
-      }
-      console.log(JSON.stringify(await recoverPurchase(args[0], args[2]), null, 2));
+      const usage = "Use recover --receipt <pending-file> --out <new-file> [--request-sha256 <approved digest>].";
+      if (action !== "--receipt" || args[1] !== "--out" || !args[0] || !args[2] ||
+          args[0].startsWith("--") || args[2].startsWith("--")) throw Error(usage);
+      const options = approvalArgs(args.slice(3), usage);
+      console.log(JSON.stringify(await recoverPurchase(args[0], args[2], fetch, options), null, 2));
       return;
     }
     if (mode === "reconcile") {
-      if (!action || args.length !== 1) throw new Error("Use reconcile <private-receipt-file> <rpc-transaction-receipt-file>.");
+      const usage = "Use reconcile <private-receipt-file> <rpc-transaction-receipt-file> [--request-sha256 <approved digest>].";
+      if (!action || !args[0] || action.startsWith("--") || args[0].startsWith("--")) throw Error(usage);
+      const options = approvalArgs(args.slice(1), usage);
       const read = async path => {
         const content = await readFile(path, "utf8");
         try { return JSON.parse(content); }
         catch { throw new Error("Invalid receipt JSON. Outcome unknown; do not retry."); }
       };
-      console.log(JSON.stringify(matchPaymentReceipt(await read(action), await read(args[0])), null, 2));
+      console.log(JSON.stringify(matchPaymentReceipt(await read(action), await read(args[0]), options), null, 2));
       return;
     }
     if ((mode === "check" || mode === "inspect") && action === "seller") {
@@ -4294,9 +4317,9 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       if (args[0] !== "--receipt" || !args[1]) throw Error(usage);
       const sample = args.at(-1) === "--sample";
       const extra = args.slice(2, sample ? -1 : undefined);
-      if (extra.length && (extra.length !== 2 || extra[0] !== "--request-sha256" || !isHash(extra[1]))) throw Error(usage);
+      const options = approvalArgs(extra, usage);
       const receipt = JSON.parse(await readFile(args[1], "utf8"));
-      console.log(JSON.stringify(auditDelivery(receipt, { sample, expectedRequestSha256: extra[1] }), null, 2));
+      console.log(JSON.stringify(auditDelivery(receipt, { sample, ...options }), null, 2));
       return;
     }
     if (mode === "audit" && action === "data-qa") {

@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.70.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.71.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.70.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.71.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.70.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.71.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.70.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.71.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1720,8 +1720,17 @@ Compare `authorization.requestSha256` with the `requestSha256` from your saved u
 With a candidate [eth_getTransactionReceipt](https://docs.base.org/base-chain/api-reference/ethereum-json-rpc-api/eth_getTransactionReceipt) JSON response from a trusted node on the authorized network, compare the two files offline:
 
 ```sh
-npx --no-install fetchdelta reconcile private-receipt.json transaction.json
+npx --no-install fetchdelta reconcile private-receipt.json transaction.json --request-sha256 "$approved"
 ```
+
+Set `approved` from the separately retained `prepare` output, not the file
+under review. On success, `requestCompared: true` means the digest in the
+local authorization matched that approval exactly. A missing or different
+digest stops the check even when the amount and recipient match. Without
+the flag, `matched: true` refers only to the transfer and authorization.
+The transfer itself does not contain the request digest. You must trust
+the local checkpoint. In JavaScript pass `{ expectedRequestSha256: approved }`
+as the third argument to `matchPaymentReceipt`.
 
 This checks the [USDC authorization](https://eips.ethereum.org/EIPS/eip-3009) by payer and nonce, the following transfer by token, parties and amount, and the transaction hash if recorded. It does not contact a node, modify either file, or prove finality or delivery. Verify the network, canonical block hash and finality independently. A missing match or elapsed time alone is not proof of nonpayment. Keep uncertain outcomes unresolved; never authorize an automatic retry. [Report problems](https://github.com/henrihallik/fetchdelta-client/issues) without posting keys, tokens, signatures or receipt files.
 
@@ -1742,9 +1751,17 @@ For pages, use distinct, direct public HTTPS URLs without a query string, fragme
 After an interruption or a recorded delivery error, use the same private file and the HTTP recovery command for **either transport**, never another pay command:
 
 ```sh
-npx --no-install fetchdelta recover --receipt pending.json --out recovered.json
-npx --no-install fetchdelta audit delivery --receipt recovered.json
+npx --no-install fetchdelta recover --receipt pending.json --out recovered.json --request-sha256 "$approved"
+npx --no-install fetchdelta audit delivery --receipt recovered.json --request-sha256 "$approved"
 ```
+
+Here too the optional digest comes from the approved `prepare` result.
+Supplying it stops a different job before any network request, including
+before the recovery token is sent. A verified recovery reports
+`requestCompared: true` when you supplied it. Do not retry a purchase or
+drop the flag to resolve a mismatch. In JavaScript pass `undefined` for
+the third argument (default fetch) and `{ expectedRequestSha256: approved }`
+as the fourth argument to `recoverPurchase`.
 
 `recoverPurchase("pending.json", "recovered.json")` does the same read in JavaScript. No wallet, signature, SDK dependencies or new payment. It ignores `API_BASE_URL` and reads only from the fixed HTTPS origin. It checks the signed transaction, original request, payer and nonce digest, edition and product-specific evidence before writing a new private file. The original file is not changed. The new receipt omits the recovery key. Only the original result can be recovered, even after it becomes stale. No source page is fetched again.
 
