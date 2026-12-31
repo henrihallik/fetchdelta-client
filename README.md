@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.74.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.75.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.74.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.75.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.74.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.75.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.74.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.75.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1713,6 +1713,67 @@ In 0.70.0+, supply the USDC amount as a plain decimal string (e.g. `"0.05"`, up 
 - Exit 1: check failed, for example on malformed input. Do not treat this as a price comparison.
 
 The same flag on `check seller` skips the payout lookup on mismatch. In JavaScript, `await checkSellerQuote(host, quote, fetch, { listedUsdc: "0.05" })` returns the mismatch with `matchesListedPrice: false`, no payout result and no optional report. Stop unless each required check is explicitly true. A price match is not a budget, validation of the requested path, payment approval or proof of service.
+
+### Compare an x402apis listing
+
+Compare an **existing unpaid** x402 v2 challenge to a recent public
+[x402apis observation](https://x402apis.com/methodology) for that exact
+operation. This does not depend on the 30-day market or seller reports.
+Obtain the numeric ID, HTTP method and public endpoint independently from
+the [directory](https://x402apis.com/docs). For example, with a saved
+challenge for [FetchDelta resolve](https://x402apis.com/endpoints/15925):
+
+```sh
+npx --no-install fetchdelta check listing 15925 GET https://fetchdelta.com/api/resolve --challenge quote.json
+```
+
+- Supply a JSON challenge, a PAYMENT-REQUIRED header or `-` for stdin as
+  with `inspect seller`. Never use a signed payment, private URL or wallet
+  key. The challenge must name the exact query-free HTTPS address and
+  declare the matching HTTP method in its Bazaar input. Use a simple
+  ASCII path. The default makes one GET to x402apis using only the ID.
+  It never calls the quoted endpoint, sends the challenge, signs or pays.
+- Requires a healthy direct listing with a 402 check under 24 hours old.
+  By default both sides must have just one offer: exact Base USDC with the USD Coin v2
+  authorization flow and a timeout of 1-300 seconds. `matches` compares
+  amount in atomic units, recipient (case insensitive) and timeout.
+  `endpointSha256` hashes compact UTF-8 JSON.stringify([method, url]).
+  `offersSha256` preserves address casing, so hashes can differ even when
+  those three fields agree for a single offer.
+- For a multi-network challenge, put `--network eip155:8453` just after
+  the challenge file on both commands (JS: `network: "eip155:8453"` in
+  the final options object). Both sides must have exactly one Base row,
+  and up to 32 offers total. All network, asset, amount, recipient and
+  scheme tuples must match, including case but ignoring row order.
+  Timeouts and authorization flow are checked only for the Base offer.
+- `checkedAt` is the directory observation time,
+  not a timestamp for your file.
+- Exit 2 on different terms, 1 on an unsupported or stale observation.
+  **Stop on either.** Even a match cannot establish who controls a wallet,
+  input coverage, available inventory, delivery or payment approval.
+  `priceOnlyNotice` recognizes an explicit FetchDelta price-only warning;
+  its absence never means a quote is safe to sign.
+
+Only to price a signed copy of the public directory JSON, add `--quote`.
+Mismatch skips this step. Stop if `quote` is null. For an explicitly
+authorized **0.002 USDC** purchase of the copy, use `pay resolve` with
+each exact `resolveArgs` item as a separate argument, `--request-sha256`
+with the approved `quote.requestSha256`, `--receipt` with a new private
+file, and `--summary-only`. Do not evaluate shell text. No automatic retry.
+Keep the original challenge private for a historical comparison offline:
+
+```sh
+npx --no-install fetchdelta audit listing 15925 GET https://fetchdelta.com/api/resolve \
+  --challenge quote.json --receipt "$receipt" --request-sha256 "$approved"
+```
+
+Freshness is checked relative to the signed fetch for an audit. Only the
+directory response is signed by FetchDelta, not the seller, your challenge
+or the comparison. Data adapted from [x402apis.com](https://x402apis.com/)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)); retain the
+credit and source when sharing. JavaScript: `checkListing(id, method, url,
+challenge, {quote: false})` (await it, ID as a string) and
+`auditListing(id, method, url, challenge, receipt, approved)`.
 
 ### Does a seller see repeat payers?
 

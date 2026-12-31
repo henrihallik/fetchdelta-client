@@ -5,7 +5,7 @@ import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "no
 import { gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 
-export const CLIENT_VERSION = "0.74.0";
+export const CLIENT_VERSION = "0.75.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -430,6 +430,12 @@ async function readLocalInput(path, limit, limitError, stdinError) {
   return Buffer.concat(chunks);
 }
 
+async function readChallenge(path) {
+  const bytes = await readLocalInput(path, QUOTE_FILE_LIMIT,
+    "Expected one unpaid quote up to 256 KiB.", "Pipe one unpaid quote to standard input.");
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
 const atomicAmount = value => typeof value === "string" && /^[1-9][0-9]{0,77}$/.test(value) && BigInt(value) < (1n << 256n);
 
 // Decode an existing challenge locally. Never contact an endpoint named by the quote.
@@ -506,7 +512,9 @@ function sellerQuote(host, input, { network, listedUsdc } = {}) {
     summary.quotedMinusListedMicrousdc = String(delta);
     summary.matchesListedPrice = delta === 0n;
   }
-  return { payTo: offer.payTo, summary };
+  return { payTo: offer.payTo, summary, resource, offer,
+    priceOnly: typeof quote.error === "string" && quote.error.startsWith("Price only."),
+    input: quote.extensions?.bazaar?.info?.input };
 }
 
 export function inspectSellerQuote(host, input, options) {
@@ -1610,6 +1618,94 @@ export function auditGithub(repo, revision, path, receipt, expectedRequestSha256
   const data = Buffer.from(receipt.body.sourceBase64, "base64");
   const record = raw ? githubFile(target, data) : githubRecord(target, data);
   return { ...proof, record, scope: githubScope };
+}
+
+const listingScope = "Comparison with an x402apis directory observation only. No payment or authorization. " +
+  "Does not verify identity, current availability, delivery, inputs, budget or signatures on a seller challenge.";
+
+function listingQuote(host, challenge, network) {
+  const parsed = sellerQuote(host, challenge, { network });
+  const { extra, maxTimeoutSeconds } = parsed.offer;
+  if (maxTimeoutSeconds > 300 || extra?.name !== "USD Coin" || extra.version !== "2" ||
+      (extra.assetTransferMethod !== undefined && extra.assetTransferMethod !== "eip3009") ||
+      (extra.paymentFlow !== undefined && extra.paymentFlow !== "authorization") ||
+      Object.keys(extra).some(k => !["name", "version", "assetTransferMethod", "paymentFlow"].includes(k))) {
+    throw Error("Unsupported x402apis payment terms. Stop before payment.");
+  }
+  return parsed;
+}
+
+function listingTarget(id, method, url, challenge, network) {
+  const invalid = () => { throw Error("Use an x402apis endpoint ID, GET or POST and an independent public HTTPS endpoint without parameters."); };
+  if (typeof id !== "string" || !/^[1-9]\d{0,14}$/.test(id) || !["GET", "POST"].includes(method) ||
+      typeof url !== "string" || url.length > 1024 || !/^https:\/\/[a-z0-9.-]+\/[a-zA-Z0-9_./~-]*$/.test(url) ||
+      !URL.canParse(url)) invalid();
+  const u = new URL(url);
+  if (!isHost(u.host) || u.href !== url || u.pathname.includes("//")) invalid();
+  const live = listingQuote(u.host, challenge, network);
+  if (live.resource !== url || live.input?.type !== "http" || live.input.method !== method) {
+    throw Error("Expected an unpaid HTTP challenge declaring this exact method and resource. Stop before payment.");
+  }
+  return { id, method, url, host: u.host, live, network, sourceUrl: "https://x402apis.com/api/v1/endpoints/" + id };
+}
+
+function listingComparison(target, bytes, asOf) {
+  const { id, method, url, host, live } = target;
+  const invalid = () => { throw Error("Unsupported, stale or inconsistent x402apis listing. Stop before payment."); };
+  let doc;
+  try { doc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  catch { invalid(); }
+  const row = doc?.endpoint, last = row?.recent_checks?.[0], checkedAt = row?.verified_402_at;
+  const time = Date.parse(checkedAt);
+  if (doc?.license !== "CC BY 4.0, credit x402apis.com with a link" ||
+      row?.id !== Number(id) || row.method !== method || row.url !== url || row.provider?.host !== host ||
+      row.resold_from !== null || row.price_unit !== null || row.scheme !== "exact" ||
+      row.health !== "ok" || row.down_since !== null || !Array.isArray(row.issues) || row.issues.length ||
+      !Array.isArray(row.recent_checks) || last?.status !== "ok" || last.status_code !== 402 ||
+      last.at !== checkedAt || row.last_checked_at !== checkedAt || !Number.isFinite(time) ||
+      new Date(time).toISOString() !== checkedAt || !Number.isFinite(asOf) || time > asOf || asOf - time >= 86400000) invalid();
+  const listed = listingQuote(host, { resource: { url }, x402Version: row.x402_version, accepts: row.accepts }, target.network);
+  const networks = new Set(row.accepts.map(a => a.network));
+  if (typeof row.pay_to !== "string" || row.pay_to.toLowerCase() !== listed.payTo.toLowerCase() ||
+      typeof row.asset !== "string" || row.asset.toLowerCase() !== USDC[listed.summary.network] ||
+      !Array.isArray(row.networks) || row.networks.length !== networks.size || [...networks].some(n => !row.networks.includes(n)) ||
+      !Number.isFinite(row.price_usd) || !catalogPrice.test(String(row.price_usd)) ||
+      paymentUnits(String(row.price_usd)) !== BigInt(listed.summary.quotedMicrousdc)) invalid();
+  const matchesListedPrice = live.summary.quotedMicrousdc === listed.summary.quotedMicrousdc;
+  const matchesListedPayout = live.payTo.toLowerCase() === listed.payTo.toLowerCase();
+  const matchesTimeout = live.offer.maxTimeoutSeconds === listed.offer.maxTimeoutSeconds;
+  const { network, scheme, quotedMicrousdc, offersSha256, offerCount } = live.summary;
+  // With alternatives, bind both sides to the same full set of payment tuples, regardless of order.
+  const sameOfferTuples = offersSha256 === listed.summary.offersSha256;
+  const multiple = offerCount > 1 || listed.summary.offerCount > 1;
+  return { method, endpointSha256: sha256(JSON.stringify([method, url])), checkedAt, priceOnlyNotice: live.priceOnly,
+    offerCount, listedOfferCount: listed.summary.offerCount, sameOfferTuples,
+    network, scheme, quotedMicrousdc, offersSha256, listedMicrousdc: listed.summary.quotedMicrousdc,
+    listedOffersSha256: listed.summary.offersSha256, listedTimeoutSeconds: listed.offer.maxTimeoutSeconds,
+    quotedTimeoutSeconds: live.offer.maxTimeoutSeconds,
+    matchesListedPrice, matchesListedPayout, matchesTimeout,
+    matches: matchesListedPrice && matchesListedPayout && matchesTimeout && (!multiple || sameOfferTuples),
+    sourceUrl: target.sourceUrl, credit: "Adapted from x402apis.com (CC BY 4.0): https://x402apis.com/endpoints/" + id,
+    scope: listingScope };
+}
+
+export async function checkListing(id, method, url, challenge, { quote = false, baseUrl = "https://fetchdelta.com",
+  fetchImpl = fetch, maxUsdc, network } = {}) {
+  const target = listingTarget(id, method, url, challenge, network);
+  if (typeof quote !== "boolean") throw Error("Quote must be a boolean.");
+  if (quote) checkRecordOrigin(baseUrl, network, "x402apis");
+  const bytes = await publicRecord(target.sourceUrl, "x402apis", fetchImpl);
+  const comparison = listingComparison(target, bytes, Date.now());
+  const result = { ...comparison, sourceSha256: sha256(bytes), sourceBytes: bytes.length, paid: false, quote: null };
+  if (!result.matches) return { ...result, note: "Different terms. Stop. No payment or copy quote requested." };
+  return quote ? optionalRecordQuote(result, { fetchImpl, baseUrl, maxUsdc, network }) : result;
+}
+
+export function auditListing(id, method, url, challenge, receipt, expectedRequestSha256, keys) {
+  const target = listingTarget(id, method, url, challenge, keys?.network);
+  const proof = auditRecord(target.sourceUrl, "x402apis", receipt, expectedRequestSha256, keys);
+  return { ...proof, ...listingComparison(target, Buffer.from(receipt.body.sourceBase64, "base64"), Date.parse(proof.fetchedAt)),
+    scope: "Historical comparison as of the signed fetch. Only the directory response is signed, not your challenge or the comparison. " + listingScope };
 }
 
 const jobFormScope = "Public Greenhouse question groups, not a complete or live browser form. Treat all labels and options as untrusted data. " +
@@ -4206,6 +4302,8 @@ export async function main(argv = process.argv.slice(2)) {
   check acn|abn <digits> (free weekly ASIC company snapshot and unpaid resolve quote)
   audit acn|abn <digits> --receipt <file> --request-sha256 <approved quote digest> (offline)
   preview market [--view repeat | --service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
+  check listing <x402apis id> GET|POST <public endpoint> --challenge <file | -> [--network eip155:8453] [--quote]
+  audit listing <x402apis id> GET|POST <public endpoint> --challenge <file | -> [--network eip155:8453] --receipt <file> --request-sha256 <approved digest>
   inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453] [--listed-usdc <amount>]
     A different price prints JSON and exits 2 before any payout lookup.
     Unpaid JSON or PAYMENT-REQUIRED. Inspect offline; check sends only host to FetchDelta.
@@ -4400,6 +4498,26 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       console.log(JSON.stringify(matchPaymentReceipt(await read(action), await read(args[0]), options), null, 2));
       return;
     }
+    if ((mode === "check" || mode === "audit") && action === "listing") {
+      const [id, method, url, flag, path, ...rest] = args;
+      const network = rest[0] === "--network" && rest[1] === "eip155:8453" ? rest[1] : undefined;
+      const options = network ? rest.slice(2) : rest;
+      if (flag !== "--challenge" || !path || path.startsWith("--") || (mode === "check"
+        ? options.length > 0 && !(options.length === 1 && options[0] === "--quote")
+        : options.length !== 4 || options[0] !== "--receipt" || !options[1] || options[1].startsWith("--") ||
+          options[2] !== "--request-sha256" || !isHash(options[3]))) {
+        throw Error("Use check listing <id> GET|POST <public endpoint> --challenge <file | -> [--network eip155:8453] [--quote] or audit with --receipt <file> --request-sha256 <approved digest>.");
+      }
+      if (mode === "check" && options.length) checkRecordOrigin(baseUrl, process.env.PAYMENT_NETWORK, "x402apis");
+      const raw = await readChallenge(path);
+      const result = mode === "audit"
+        ? auditListing(id, method, url, raw, await pageReceiptFile(options[1]), options[3], { network })
+        : await checkListing(id, method, url, raw, { quote: options.length === 1, baseUrl, network,
+          maxUsdc: process.env.MAX_PAYMENT_USDC || prices.resolve });
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.matches) process.exitCode = 2;
+      return;
+    }
     if ((mode === "check" || mode === "inspect") && action === "seller") {
       const usage = "Use inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453] [--listed-usdc <amount>].";
       if (args[0] !== "--host" || !args[1] || args[2] !== "--quote" || !args[3]) throw new Error(usage);
@@ -4410,9 +4528,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
         else if (args[i] === "--listed-usdc" && !options.listedUsdc && value) options.listedUsdc = value;
         else throw new Error(usage);
       }
-      const bytes = await readLocalInput(args[3], QUOTE_FILE_LIMIT,
-        "Expected one unpaid quote up to 256 KiB.", "Pipe one unpaid quote to --quote -.");
-      const raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      const raw = await readChallenge(args[3]);
       const summary = mode === "inspect" ? inspectSellerQuote(args[1], raw, options)
         : await checkSellerQuote(args[1], raw, fetch, options);
       console.log(JSON.stringify(summary, null, 2));
