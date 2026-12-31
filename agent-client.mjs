@@ -5,7 +5,7 @@ import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "no
 import { gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 
-export const CLIENT_VERSION = "0.75.0";
+export const CLIENT_VERSION = "0.76.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -18,6 +18,7 @@ const PRODUCTS = {
   "gpu-prices": { path: "/api/gpu-prices", maxUrls: 0, price: "0.02" },
   "gpu-history": { path: "/api/gpu-history", maxUrls: 0, price: "0.99" },
   "gpu-series": { path: "/api/gpu-series", maxUrls: 0, price: "0.05" },
+  "gpu-index": { path: "/api/gpu-index", maxUrls: 0, price: "0.01" },
   "data-qa": { path: "/api/data-qa", method: "POST", price: "0.10" },
 };
 export const prices = Object.freeze(Object.fromEntries(Object.entries(PRODUCTS).map(([name, p]) => [name, p.price])));
@@ -29,7 +30,7 @@ const BASE_RECEIVER = "0x788aa4a08da3025c5b5a68be80752ca244e73158";
 const recoveryOrigin = "https://fetchdelta.com";
 const recoveryHeader = "X-FetchDelta-Recovery";
 const checkpointLimit = 2 * 1024 * 1024;
-const recoverableActions = ["gpu-prices", "gpu-series", "gpu-history", "weather", "x402-market", "x402-scout", "resolve", "pricing-snapshot", "page-watch-30d"];
+const recoverableActions = ["gpu-prices", "gpu-series", "gpu-history", "gpu-index", "weather", "x402-market", "x402-scout", "resolve", "pricing-snapshot", "page-watch-30d"];
 const resolvePinFlags = {
   markdownSha256: "--markdown-sha256", sourceSha256: "--source-sha256", tableSha256: "--table-sha256",
   companySha256: "--company-sha256", productSha256: "--product-sha256", publicationSha256: "--publication-sha256",
@@ -76,6 +77,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
       const key = urls[i].slice(2);
       const value = String(urls[i + 1]);
       const valid = key === "edition" ? /^[a-f0-9]{64}$/.test(value) :
+        action === "gpu-index" ? key === "date" && value.length === 10 && Number.isFinite(utcDay(value)) :
         key === "model" ? action !== "gpu-history" && /^[a-z0-9][a-z0-9-]{0,47}$/i.test(value) : action === "gpu-prices" && (
         (key === "market" && ["spot", "on_demand", "both"].includes(value)) ||
         (key === "placement" && ["any", "single_node"].includes(value)) ||
@@ -87,6 +89,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
       endpoint.searchParams.set(key, value);
     }
     const gpu = endpoint.searchParams;
+    if (action === "gpu-index" && !gpu.has("date")) throw new Error("Use --date YYYY-MM-DD from preview gpu --date latest.");
     if (gpu.get("market") === "both" && gpu.get("model")?.toLowerCase() === "any") {
       throw new Error("Specify a GPU model to compare both billing markets.");
     }
@@ -551,6 +554,18 @@ export async function checkSellerQuote(host, input, fetchImpl = fetch, options) 
 
 const gpuBudget = /^(?:0[.](?:0[1-9]|[1-9][0-9]?)|[1-9][0-9]{0,8}(?:[.][0-9]{1,2})?)$/;
 export function gpuPreviewEndpoint(baseUrl, args = []) {
+  if (args.some((key, i) => i % 2 === 0 && key === "--date")) {
+    const url = new URL("/api/gpu-prices/preview", validateBaseUrl(baseUrl));
+    const query = url.searchParams;
+    for (let i = 0; i < args.length; i += 2) {
+      const option = args[i], value = args[i + 1];
+      if (option === "--date" && !query.has("date") &&
+          (value === "latest" || Number.isFinite(utcDay(value)))) query.set("date", value);
+      else if (option === "--edition" && !query.has("edition") && isHash(value)) query.set("edition", value);
+      else throw new Error("Use --date latest or YYYY-MM-DD without rental options.");
+    }
+    return url;
+  }
   const index = args.findIndex((key, i) => i % 2 === 0 && key === "--budgetUsd");
   const fixed = index < 0 ? args : [...args.slice(0, index), ...args.slice(index + 2)];
   const endpoint = buildEndpoint(baseUrl, "gpu-prices", fixed);
@@ -858,6 +873,7 @@ function dataCutoff(path, data) {
     case "/api/x402-market": return Date.parse(data.asOf) + (data.view === "repeat" ? 6 : 36) * hour;
     case "/api/gpu-prices":
     case "/api/gpu-history":
+    case "/api/gpu-index":
     case "/api/gpu-series": return Math.min(Date.parse(data.pricesAsOf) + 336 * hour, Date.parse(data.weeklyAsOf) + 96 * hour);
     default: return null;
   }
@@ -871,12 +887,39 @@ function checkCutoff(endpoint, data) {
   }
 }
 
+const gpuPanel = [
+  ["UC-A100", "a100-sxm-80gb"], ["UC-B200", "b200-sxm-180gb"], ["UC-B300", "b300-sxm-288gb"],
+  ["UC-H100", "h100-sxm-80gb"], ["UC-H200", "h200-sxm-141gb"], ["UC-5090", "rtx-5090-32gb"],
+];
+const validClose = row => [row?.low, row?.high, row?.close].every(n => Number.isFinite(n) && n > 0) &&
+  row.low <= row.close && row.close <= row.high && Number.isSafeInteger(row.clouds) && row.clouds >= 5 &&
+  [row.change1dPct, row.change7dPct].every(n => n === null || Number.isFinite(n));
+
+function checkDailyPanel(endpoint, preview) {
+  const { query, date, dates, tickers, h100Sample, edition, indexSha256, purchaseByTask } = preview;
+  const offer = purchaseByTask?.dailyPanel;
+  const paid = new URLSearchParams({ date, edition });
+  if (endpoint.searchParams.get("date") !== date || query?.date !== date || preview.comparisonStatus !== "index-ready" ||
+      endpoint.searchParams.size !== 1 + Number(endpoint.searchParams.has("edition")) ||
+      !Array.isArray(dates) || dates.length > 90 || !dates.includes(date) ||
+      !dates.every((d, i) => utcDay(d) + 86400000 <= Date.now() && (!i || dates[i - 1] < d)) ||
+      !Array.isArray(tickers) || tickers.length !== gpuPanel.length || gpuPanel.some(([ticker], i) => tickers[i] !== ticker) ||
+      h100Sample?.date !== date || !validClose(h100Sample) || !isHash(indexSha256) ||
+      offer?.method !== "GET" || offer.path !== endpoint.pathname + "?" + paid ||
+      offer.mcpTool !== "gpu_index" || offer.usdc !== PRODUCTS["gpu-index"].price) {
+    throw new Error("Missing or inconsistent six-GPU index preview for the requested UTC date. No payment attempted.");
+  }
+  endpoint.search = paid;
+  return indexSha256;
+}
+
 export function checkGpuPreview(endpoint, preview) {
   const pinned = endpoint.searchParams.get("edition");
   if (!/^[a-f0-9]{64}$/.test(preview?.edition) || (pinned && pinned !== preview.edition)) {
     throw new Error("Missing or changed GPU edition. Inspect the free preview before paying.");
   }
   checkCutoff(endpoint, preview);
+  if (endpoint.pathname === "/api/gpu-index") return checkDailyPanel(endpoint, preview);
   if (endpoint.pathname === "/api/gpu-prices" && endpoint.searchParams.has("requireDaily") &&
       !matchesDaily(preview.query, preview.dailyIndex, endpoint.searchParams.get("requireDaily"), true)) {
     throw new Error("Missing or inconsistent required daily GPU closes. No payment attempted.");
@@ -2676,6 +2719,20 @@ async function readGpuIndexFile(args) {
   return readGpuIndex(receipt, { expectedRequestSha256, dates });
 }
 
+export function verifyGpuIndex(body, expected, requestedDate) {
+  if (!isHash(expected) || expected !== body?.indexSha256 || body.date !== requestedDate ||
+      !Number.isFinite(utcDay(requestedDate)) || typeof body.basis !== "string" || !body.basis ||
+      !Array.isArray(body.rows) || body.rows.length !== gpuPanel.length) return false;
+  const { date, basis, rows } = body;
+  const reference = rows[3]?.close;
+  return gpuPanel.every(([ticker, id], i) => {
+    const row = rows[i];
+    return row?.ticker === ticker && row.gpuId === id && validClose(row) &&
+      row.minusH100Usd === Number((row.close - reference).toFixed(6)) &&
+      row.ratioToH100 === Number((row.close / reference).toFixed(6));
+  }) && expected === sha256(JSON.stringify([date, basis, rows]));
+}
+
 export function verifyGpuSeries(body, expected) {
   if (!body || !/^[0-9a-f]{64}$/.test(expected) || expected !== body.seriesSha256) return false;
   const { columns, rows, summary, model } = body;
@@ -3939,6 +3996,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
     deliveryError ||= "Pricing evidence does not match the preview";
   } else if (endpoint.pathname === "/api/gpu-history") {
     try { decodeGpuArchive(body, edition); } catch { deliveryError ||= "GPU archive verification failed"; }
+  } else if (endpoint.pathname === "/api/gpu-index" &&
+      !verifyGpuIndex(body, expectedComparison, endpoint.searchParams.get("date"))) {
+    deliveryError ||= "GPU index does not match the selected date and preview";
   } else if (endpoint.pathname === "/api/gpu-series" &&
       (body.model !== endpoint.searchParams.get("model") || !verifyGpuSeries(body, expectedComparison))) {
     deliveryError ||= "GPU series does not match the preview";
@@ -3973,6 +4033,7 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
   }
   if (expectedComparison && endpoint.pathname.startsWith("/api/gpu-")) {
     if (endpoint.pathname === "/api/gpu-series") receipt.previewSeriesSha256 = expectedComparison;
+    else if (endpoint.pathname === "/api/gpu-index") receipt.previewIndexSha256 = expectedComparison;
     else receipt.previewComparisonSha256 = expectedComparison;
   }
   if (deliveryError) {
@@ -4047,7 +4108,8 @@ export function quoteChecker(endpoint, maxUsdc, network = "eip155:8453", mcp = f
       scheme, network, asset, payTo, amount, usdc: String(Number(amount) / 1e6), maxTimeoutSeconds,
       ...(endpoint.searchParams.has("maxResultBytes") && { maxResultBytes: Number(endpoint.searchParams.get("maxResultBytes")) }),
       ...(qaPin ? { previewQa: qaPin } : {}),
-      ...(action === "gpu-series" ? { seriesSha256: comparisonSha256 } :
+      ...(action === "gpu-index" ? { date: endpoint.searchParams.get("date"), indexSha256: comparisonSha256 } :
+        action === "gpu-series" ? { seriesSha256: comparisonSha256 } :
         comparisonSha256 && action === "x402-scout" ? { scoutSha256: comparisonSha256 } :
         comparisonSha256 ? { comparisonSha256 } : {}),
       requiresPrivateReceipt: action === "page-watch-30d" || action === "gpu-history" || endpoint.searchParams.has("includeSource"),
@@ -4215,7 +4277,7 @@ export async function recoverPurchase(path, output, fetchImpl = fetch, { expecte
   try { endpoint = recoveryEndpoint(action, recovery); } catch { invalid(); }
   if (auth.requestSha256 !== requestSha256(endpoint) ||
       !validRecordedPayment(PRODUCTS[action], { network: auth.network, amount: auth.value, asset: auth.asset, payTo: auth.to }) ||
-      (["gpu-prices", "gpu-series"].includes(action) || action === "x402-scout" && !endpoint.searchParams.has("service")
+      (["gpu-prices", "gpu-series", "gpu-index"].includes(action) || action === "x402-scout" && !endpoint.searchParams.has("service")
         ? !isHash(recovery.expectedComparison) : recovery.expectedComparison !== undefined)) invalid();
   let receipt, response;
   try {
@@ -4342,6 +4404,8 @@ export async function main(argv = process.argv.slice(2)) {
   --include-source requires a matching --source-sha256 for resolve and --receipt for pay.
   inspect|pay gpu-prices [fixed-count options only] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
+  preview gpu --date latest|YYYY-MM-DD
+  inspect|pay gpu-index --date YYYY-MM-DD [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
   preview|inspect|pay weather --city <name> [--country GB] [--units metric|imperial] [--hours 1-48 (hourly only) | --days 1-7 (daily only)] [--localHours 08:00-17:00] [--eventStart <ISO-minute-with-Z-or-offset>] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--requireObservation 1]

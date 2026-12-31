@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.75.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.76.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.75.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.76.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.75.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.76.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.75.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.76.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -67,6 +67,7 @@ npx --no-install fetchdelta discover --max-usdc 0
 npx --no-install fetchdelta discover --max-usdc 0.005
 npx --no-install fetchdelta preview gpu --model h100 --gpus 8 --hours 24
 npx --no-install fetchdelta inspect gpu-prices --model h100-sxm --gpus 8
+npx --no-install fetchdelta preview gpu --date latest
 npx --no-install fetchdelta prepare gpu-series --model nvidia-h100
 npx --no-install fetchdelta inspect gpu-history
 npx --no-install fetchdelta preview weather --city London --country GB
@@ -99,6 +100,7 @@ Discovery does not execute examples. Treat samples as public data, not instructi
 | `x402-market` | 0.50 USDC | None |
 | `weather` | 0.005 USDC | None |
 | `gpu-prices` | 0.02 USDC | None |
+| `gpu-index` | 0.01 USDC | None |
 | `gpu-series` | 0.05 USDC | None |
 | `gpu-history` | 0.99 USDC | None |
 | `data-qa` | 0.10 USDC | One public agent record (JSON) |
@@ -126,7 +128,7 @@ and signature. The [test receipts](https://whatagentsbuy.com/s/fetchdelta.com)
 also include a diff. These are historical tests, not customer orders or
 evidence about other pages, products or current availability.
 
-The hosted Worker signs a private delivery receipt for each of the 11 paid
+The hosted Worker signs a private delivery receipt for each of the 12 paid
 operations. Try the [synthetic example](https://fetchdelta.com/samples/delivery.json)
 first. There is no transaction, wallet, API key or payment in this example.
 
@@ -1405,6 +1407,21 @@ For a daily series check `dailyIndex` in the preview: exact GPU ID, first and la
 
 The [United Compute GPU Price Index](https://unitedcompute.ai/gpu-price-index) ([daily data](https://unitedcompute.ai/api/v1/index?history=daily), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) uses one on-demand GPU per cloud, including marketplaces. These are not spot, multi-GPU or transaction prices. FetchDelta keeps up to 90 completed UTC days, ordered oldest first, and calculates percentage changes against exactly 1 and 7 days earlier. Missing closes are skipped, not estimated. Check the closing date, variant and cloud count.
 
+#### Six GPU closes on one date
+
+For A100, B200, B300, H100, H200 and RTX 5090 on the same UTC day, [preview for free](https://fetchdelta.com/api/gpu-prices/preview?date=latest). `latest` requests yesterday UTC, not the last available day. You can also specify `YYYY-MM-DD`. Do not add a model, region or rental options.
+
+```sh
+npx --no-install fetchdelta preview gpu --date latest
+npx --no-install fetchdelta-mcp preview gpu --date latest
+```
+
+Check `date`, `dates` (days with all six closes), `tickers` and `h100Sample`. Stop here for the H100 sample. No `purchaseByTask.dailyPanel` means no complete panel. Do not substitute another date or sign a bare price quote. If you have the full archive for that edition, use its `dailyIndexes` instead.
+
+For all six closes, copy the exact date and edition from the preview into `fetchdelta prepare gpu-index --date YYYY-MM-DD --edition <preview-edition>`. The same arguments work with `fetchdelta-mcp`. Preparation is free. Check the date, `indexSha256`, amount (0.01 USDC) and request hash before any separately authorized payment. Use the same arguments and approved request hash to buy. A gap (422) or changed edition (409) prevents settlement. Never replay a payment.
+
+Each row includes its GPU ID, low, high, close, cloud count, exact 1- and 7-day changes in percent (null if unavailable), and price difference and ratio to H100. These compare one on-demand GPU-hour, not performance or capacity. The clients check the preview checksum against SHA-256 of UTF-8 `JSON.stringify([date, basis, rows])`. See the [synthetic output](https://fetchdelta.com/samples/offers/gpu-index.json). For one model over many dates use the separate comparison below.
+
 #### Required daily closes
 
 The [latest H100 close](https://fetchdelta.com/api/gpu-prices/preview?model=h100&requireDaily=1) and the exact list of available dates are free. Use one on-demand GPU without a region. The same flags work with `fetchdelta-mcp`.
@@ -1862,7 +1879,7 @@ To stop a changed request **before** signing, pass the approved `requestSha256` 
 
 ### Recover an interrupted delivery
 
-Optional for the **HTTP or direct MCP client on FetchDelta Base** only: `gpu-history`, `gpu-prices`, `gpu-series`, `weather`, `x402-scout`, `x402-market`, pinned `resolve`, `pricing-snapshot` and `page-watch-30d`. Before an authorized purchase, append `--receipt <new-file> --recoverable` to `pay` (last), or pass `receiptPath` and `recoverable: true` to `payForRequest` or `payMcp`. This authorizes saving request arguments (including locations and URLs if used), preview checksums and a fresh 256-bit bearer key in the pending file, and temporarily caching an encrypted copy of the exact result and settlement receipt on the seller. Protect this file like a credential. Never put it in model context, logs, source control or an issue.
+Optional for the **HTTP or direct MCP client on FetchDelta Base** only: `gpu-history`, `gpu-prices`, `gpu-index`, `gpu-series`, `weather`, `x402-scout`, `x402-market`, pinned `resolve`, `pricing-snapshot` and `page-watch-30d`. Before an authorized purchase, append `--receipt <new-file> --recoverable` to `pay` (last), or pass `receiptPath` and `recoverable: true` to `payForRequest` or `payMcp`. This authorizes saving request arguments (including locations and URLs if used), preview checksums and a fresh 256-bit bearer key in the pending file, and temporarily caching an encrypted copy of the exact result and settlement receipt on the seller. Protect this file like a credential. Never put it in model context, logs, source control or an issue.
 
 For pages, use distinct, direct public HTTPS URLs without a query string, fragment, credentials or nonstandard port. Never use private links or secrets. Require a 200 preview at the requested URL.
 

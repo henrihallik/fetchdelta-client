@@ -241,6 +241,8 @@ export async function main(argv = process.argv.slice(2)) {
   preview gpu --model h100 --hours 24 --budgetUsd 500 (free sizing only, no --gpus)
   inspect|pay gpu-prices [fixed-count options only] [--edition <hash>]
   inspect|pay gpu-series [--model nvidia-h100] [--edition <hash>]
+  preview gpu --date latest|YYYY-MM-DD
+  inspect|pay gpu-index --date YYYY-MM-DD [--edition <hash>]
   inspect|pay gpu-history [--edition <hash>] [--receipt <file> required for pay]
   unpack <receipt-file> <new-json-file> (offline)
   For US states use --city "City, ST" --country US. Resolve multiple matches with place.choices before paying.
