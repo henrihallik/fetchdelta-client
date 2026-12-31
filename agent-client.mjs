@@ -5,7 +5,7 @@ import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "no
 import { gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 
-export const CLIENT_VERSION = "0.68.0";
+export const CLIENT_VERSION = "0.69.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -133,12 +133,16 @@ export function buildEndpoint(baseUrl, action, urls = []) {
       const value = urls[i + 1];
       const category = flag === "--category" && action === "x402-scout" && ["All", "AI", "Blockchain", "Compute", "Content", "Data", "Finance", "Other", "Verification"].includes(value);
       const service = flag === "--service" && action === "x402-scout" && isService(value);
+      const repeat = flag === "--view" && action === "x402-scout" && value === "repeat";
       const edition = flag === "--edition" && isHash(value);
-      if (!(category || edition || service) || endpoint.searchParams.has(flag.slice(2))) throw new Error("Invalid or repeated market option.");
+      if (!(category || edition || service || repeat) || endpoint.searchParams.has(flag.slice(2))) throw new Error("Invalid or repeated market option.");
       endpoint.searchParams.set(flag.slice(2), value);
     }
     if (endpoint.searchParams.has("service") && (endpoint.searchParams.get("category") ?? "All") !== "All") {
       throw new Error("A service selects its own category.");
+    }
+    if (endpoint.searchParams.has("view") && (endpoint.searchParams.has("category") || endpoint.searchParams.has("service"))) {
+      throw new Error("Use --view repeat without a category or service.");
     }
     return endpoint;
   }
@@ -207,8 +211,10 @@ export function marketPreviewWait(body) {
   const { preview, retryAfterSeconds } = body ?? {};
   if (preview !== "/api/x402-market/preview" || !Number.isInteger(retryAfterSeconds) ||
       retryAfterSeconds < 1 || retryAfterSeconds > 86400) return null;
+  const sample = body.repeatPreview?.previewPath === preview + "?view=repeat"
+    ? " Separate free sample of 7-day repeat Base payer bounds: preview market --view repeat." : "";
   return Object.assign(new Error("Retry only the free market preview after " + retryAfterSeconds +
-    " seconds. No payment attempted."), { preview, retryAfterSeconds });
+    " seconds. No payment attempted." + sample), { preview, retryAfterSeconds });
 }
 
 async function readJsonResponse(response, { unpaidMarket = false } = {}) {
@@ -366,6 +372,7 @@ export async function previewPage(baseUrl, targetUrl, fetchImpl = fetch, include
 
 export function marketPreviewArgs(args) {
   if (!args.length) return {};
+  if (args.length === 2 && args[0] === "--view" && args[1] === "repeat") return { view: "repeat" };
   if (args.length === 2 && args[0] === "--service" && isService(args[1])) return { service: args[1] };
   if (args[0] === "--host" && isHost(args[1])) {
     if (args.length === 2) return { host: args[1] };
@@ -373,7 +380,7 @@ export function marketPreviewArgs(args) {
       return { host: args[1], payTo: args[3] };
     }
   }
-  throw new Error("Use preview market [--service <slug> | --host <lowercase hostname> [--pay-to <Base USDC recipient>]].");
+  throw new Error("Use preview market [--view repeat | --service <slug> | --host <lowercase hostname> [--pay-to <Base USDC recipient>]].");
 }
 
 export function checkSellerHost(data, host, payTo, baseUrl = "https://fetchdelta.com") {
@@ -391,7 +398,9 @@ export function checkSellerHost(data, host, payTo, baseUrl = "https://fetchdelta
 export async function previewMarket(baseUrl, fetchImpl = fetch, service = null) {
   const url = new URL("/api/x402-market/preview", validateBaseUrl(baseUrl));
   const host = service?.host;
-  if (host !== undefined) {
+  if (service?.view === "repeat" && Object.keys(service).length === 1) {
+    url.searchParams.set("view", "repeat");
+  } else if (host !== undefined) {
     if (!isHost(host) || Object.keys(service).some(k => k !== "host" && k !== "payTo")) {
       throw new Error("Expected one lowercase API hostname.");
     }
@@ -814,7 +823,7 @@ function dataCutoff(path, data) {
     case "/api/weather": return Math.min(Date.parse(data.forecastStart), Date.parse(data.issuedAt) + 12 * hour,
       data.observation ? Date.parse(data.observation.observedAt) + 90 * 60000 : Infinity);
     case "/api/x402-scout":
-    case "/api/x402-market": return Date.parse(data.asOf) + 36 * hour;
+    case "/api/x402-market": return Date.parse(data.asOf) + (data.view === "repeat" ? 6 : 36) * hour;
     case "/api/gpu-prices":
     case "/api/gpu-history":
     case "/api/gpu-series": return Math.min(Date.parse(data.pricesAsOf) + 336 * hour, Date.parse(data.weeklyAsOf) + 96 * hour);
@@ -2926,7 +2935,55 @@ async function readWeatherFile(args) {
   return readWeather(receipt, { expectedRequestSha256, ...choice });
 }
 
+function repeatRow(row) {
+  const { host, payments7d: n, payers7d: p, topPayments7d: k, repeatMin, repeatMax } = row ?? {};
+  if (!isHost(host) || ![n, p, k].every(x => Number.isSafeInteger(x) && x > 0) || n > 10000 ||
+      p > n || k > n - p + 1 || n > p * k || (n >= 20 && k * 2 >= n)) return false;
+  const { estimatedPayers7d, settlements30d, buyers30d, volumeUsd30d, independent30d: review } = row;
+  if (!Number.isSafeInteger(estimatedPayers7d) || estimatedPayers7d < 0 || estimatedPayers7d > p ||
+      !Number.isSafeInteger(settlements30d) || !Number.isSafeInteger(buyers30d) ||
+      buyers30d < 1 || buyers30d > settlements30d || !Number.isFinite(volumeUsd30d) || volumeUsd30d < 1 ||
+      row.evidence !== "https://x402apis.com/api/v1/providers/" + host) return false;
+  if (review !== null && (typeof review?.estimated !== "boolean" || !Number.isSafeInteger(review.buyers) ||
+      review.buyers < 0 || review.buyers > buyers30d || !Number.isFinite(review.usd) ||
+      review.usd < 0 || review.usd > volumeUsd30d)) return false;
+  return repeatMin === (k === 1 ? 0 : Math.ceil((n - p) / (k - 1))) &&
+    repeatMax === (k === 1 ? 0 : Math.min(p, n - p - k + 2));
+}
+
+function repeatOrdered(a, b) {
+  if (a.repeatMin !== b.repeatMin) return a.repeatMin > b.repeatMin;
+  const delta = a.topPayments7d * b.payments7d - b.topPayments7d * a.payments7d;
+  return delta === 0 ? a.host < b.host : delta < 0;
+}
+
+function repeatCoverage(data) {
+  const c = data?.coverage;
+  const rejected = ["shared", "unmatched", "truncated", "invalid", "outdated", "concentrated"].map(k => c?.rejected?.[k]);
+  return data?.view === "repeat" && c?.screened === 30 && c.minimumRows === 5 &&
+    Number.isSafeInteger(c.qualified) && c.qualified >= 5 && c.qualified <= c.screened &&
+    rejected.every(n => Number.isSafeInteger(n) && n >= 0) && rejected.reduce((n, v) => n + v, c.qualified) === c.screened &&
+    Number.isSafeInteger(c.reviewed) && c.reviewed >= 0 && c.reviewed <= c.qualified;
+}
+
 export function checkMarketPreview(endpoint, preview) {
+  const q = endpoint.searchParams;
+  if (q.has("view") || preview?.view !== undefined) {
+    const edition = preview?.edition, offer = preview?.offers?.[0], checksum = preview?.scoutChecksums?.repeat;
+    if (endpoint.pathname !== "/api/x402-scout" || q.get("view") !== "repeat" || q.has("category") || q.has("service") ||
+        !repeatCoverage(preview) || !isHash(edition) || !isHash(checksum) || q.has("edition") && q.get("edition") !== edition ||
+        !Array.isArray(preview.offers) || preview.offers.length !== 1 || offer?.mcpTool !== "x402_scout" ||
+        offer.protocol !== "x402" || offer.method !== "GET" || offer.usdc !== prices["x402-scout"] ||
+        offer.benchmarkServices !== preview.coverage.qualified ||
+        offer.path !== "/api/x402-scout?view=repeat&edition=" + edition || !Array.isArray(preview.sample) ||
+        preview.sample.length !== 1 || !repeatRow(preview.sample[0]) ||
+        offer.rankingRows !== Math.min(10, preview.coverage.qualified) || offer.additionalRows !== offer.rankingRows - 1) {
+      throw new Error("Missing or inconsistent repeat payer preview. No payment attempted.");
+    }
+    checkCutoff(endpoint, preview);
+    q.set("edition", edition);
+    return checksum;
+  }
   const service = endpoint.searchParams.get("service");
   if (service) {
     const target = preview?.selection;
@@ -2953,6 +3010,14 @@ export function checkMarketPreview(endpoint, preview) {
 
 export function verifyMarket(body, pin) {
   if (!isHash(pin?.edition) || body?.edition !== pin.edition || !Array.isArray(body.ranking)) return false;
+  if (pin.view !== undefined || body.view !== undefined) {
+    const { edition, ranking, ...rest } = body;
+    return pin.action === "x402-scout" && pin.view === "repeat" && repeatCoverage(body) &&
+      ranking.length === Math.min(10, body.coverage.qualified) && ranking.every(repeatRow) &&
+      new Set(ranking.map(row => row.host)).size === ranking.length &&
+      ranking.every((row, i) => !i || repeatOrdered(ranking[i - 1], row)) &&
+      sha256(JSON.stringify({ ...rest, ranking })) === edition && sha256(JSON.stringify(body)) === pin.scoutSha256;
+  }
   if (pin.action === "x402-scout") {
     const group = body.benchmark;
     return isHash(pin.scoutSha256) && typeof pin.category === "string" && group?.category === pin.category &&
@@ -2976,6 +3041,10 @@ export function verifySeller(body, service, edition) {
 }
 
 export async function inspectPayment(endpoint, fetchImpl = fetch, input) {
+  if (endpoint.pathname === "/api/x402-scout" && endpoint.searchParams?.get("view") === "repeat" &&
+      !endpoint.searchParams.has("edition")) {
+    checkMarketPreview(endpoint, await previewMarket(endpoint.origin, fetchImpl, { view: "repeat" }));
+  }
   const qa = endpoint.pathname === PRODUCTS["data-qa"].path;
   const response = await fetchImpl(endpoint, {
     headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30000),
@@ -3056,7 +3125,7 @@ function purchaseProduct(endpoint) {
   const product = PRODUCTS[action];
   if (!Object.hasOwn(PRODUCTS, action) || product.path !== endpoint.pathname) throw new Error("Unknown paid operation.");
   if (product.maxUrls) pageTargets(action, endpoint.searchParams.getAll("url"));
-  if (action === "weather" || action.startsWith("gpu-")) {
+  if (action === "weather" || action.startsWith("gpu-") || action.startsWith("x402-")) {
     buildEndpoint(endpoint.origin, action, [...endpoint.searchParams].flatMap(([key, value]) => ["--" + key, value]));
   }
   return product;
@@ -3534,7 +3603,9 @@ export async function finishPurchase(endpoint, receipt, file, deliveryError, exp
     receipt.previewSeller = { service: endpoint.searchParams.get("service"), edition };
   } else if (endpoint.pathname === "/api/x402-scout") {
     receipt.previewMarket = {
-      action: "x402-scout", edition, category: endpoint.searchParams.get("category") || "All", scoutSha256: expectedComparison,
+      action: "x402-scout", edition, scoutSha256: expectedComparison,
+      ...(endpoint.searchParams.has("view") ? { view: endpoint.searchParams.get("view") } :
+        { category: endpoint.searchParams.get("category") || "All" }),
     };
   } else if (endpoint.pathname === "/api/x402-market") {
     receipt.previewMarket = { action: "x402-market", edition };
@@ -3692,7 +3763,8 @@ async function pinPurchase(endpoint, fetchImpl, recoverable = false) {
     return { weather: checkWeatherPreview(await previewWeather(endpoint, fetchImpl), endpoint) };
   }
   if (["/api/x402-scout", "/api/x402-market"].includes(endpoint.pathname)) {
-    const preview = await previewMarket(endpoint.origin, fetchImpl, endpoint.searchParams.get("service"));
+    const preview = await previewMarket(endpoint.origin, fetchImpl, endpoint.searchParams.has("view") ?
+      { view: endpoint.searchParams.get("view") } : endpoint.searchParams.get("service"));
     return { expectedComparison: checkMarketPreview(endpoint, preview) };
   }
   return {};
@@ -3958,7 +4030,7 @@ export async function main(argv = process.argv.slice(2)) {
   audit lei <LEI> --receipt <file> --request-sha256 <approved quote digest> (offline)
   check acn|abn <digits> (free weekly ASIC company snapshot and unpaid resolve quote)
   audit acn|abn <digits> --receipt <file> --request-sha256 <approved quote digest> (offline)
-  preview market [--service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
+  preview market [--view repeat | --service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
   inspect|check seller --host <expected API hostname> --quote <file | -> [--network eip155:8453]
     Unpaid JSON or PAYMENT-REQUIRED. Inspect offline; check sends only host to FetchDelta.
   shortlist data-qa --records <directory.json> [--limit 1..10] (T1 only, offline)
@@ -4000,7 +4072,7 @@ export async function main(argv = process.argv.slice(2)) {
   preview|inspect|pay weather --city <name> [--country GB] [--units metric|imperial] [--hours 1-48 (hourly only) | --days 1-7 (daily only)] [--localHours 08:00-17:00] [--eventStart <ISO-minute-with-Z-or-offset>] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--requireObservation 1]
   For multiple matches use a covered place.choices previewPath. US cities: --city "City, ST" --country US.
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --timezone Europe/Tallinn --minTempC 10 --maxTempC 25 --requireWindow 1 --edition <hash>
-  inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]
+  inspect|pay x402-scout [--view repeat | --category Data | --service fetchdelta] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
   inspect|prepare|pay diff <url> [--since-sha256 <prior diff currentHash>] [--markdown-sha256 <new hash>]
   inspect <pricing-snapshot|page-watch-30d> <url> [url...]
@@ -4259,8 +4331,8 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       if (deliveryError || !verifyMarket(body, previewMarket)) {
         throw new Error("Market report does not match the saved preview. Do not repurchase.");
       }
-      const { action: product, category, edition } = previewMarket;
-      console.log(JSON.stringify({ matchesSavedPreview: true, product, category, edition, rows: body.ranking.length }));
+      const { action: product, category, view, edition } = previewMarket;
+      console.log(JSON.stringify({ matchesSavedPreview: true, product, category, view, edition, rows: body.ranking.length }));
       return;
     }
     if (mode === "audit" && action === "seller") {
@@ -4390,7 +4462,7 @@ MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).
       }
       if (action === "market") {
         const query = marketPreviewArgs(args);
-        console.log(JSON.stringify(await previewMarket(baseUrl, fetch, query.host ? query : query.service), null, 2));
+        console.log(JSON.stringify(await previewMarket(baseUrl, fetch, query.host || query.view ? query : query.service), null, 2));
         return;
       }
       const { url, includeSource } = pagePreviewArgs(action, args);

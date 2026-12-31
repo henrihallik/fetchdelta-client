@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.68.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.69.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.68.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.69.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.68.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.69.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.68.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.69.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -118,6 +118,13 @@ Use the same header and echo the extension on the signed request. These are
 seller declarations, not an external guarantee. Sample data is not current.
 
 ## Verify a Delivery
+
+For public evidence before spending, see the independent
+[What Agents Buy test of resolve](https://whatagentsbuy.com/p/fetchdelta-resolve-checked)
+(2026-12-30, one $0.002 call on example.com). The reviewer checked the page
+and signature. The [test receipts](https://whatagentsbuy.com/s/fetchdelta.com)
+also include a diff. These are historical tests, not customer orders or
+evidence about other pages, products or current availability.
 
 The hosted Worker signs a private delivery receipt for each of the 11 paid
 operations. Try the [synthetic example](https://fetchdelta.com/samples/delivery.json)
@@ -1565,6 +1572,56 @@ npx --no-install fetchdelta prepare weather --station EETN --timezone Europe/Tal
 With duplicate ICAO codes, `place.kind` is `station`. Choose the intended DWD station ID from `place.choices` and preview that station before authorizing a payment. There is no offer for an ambiguous station. The optional time zone must be UTC or a supported IANA area/location. Confirm `dailyTimezone`; it changes daily grouping, not UTC timestamps or the requested event. It does not assert that a station belongs to that zone.
 
 Each hour is assigned by its start in the selected zone, by default the city's time zone or UTC for stations and coordinates. Dates around a clock change may have 23 or 25 hours. `maxHourlyPrecipPct` is not a daily probability. Incomplete amounts or gusts result in null, not zero. Each hour includes a plain-language condition when known, reduced pressure in hPa and estimated relative humidity over water when supported by the forecast temperature and dew point.
+
+## Repeat payer ranking
+
+Which x402 providers show evidence of repeat Base payments? Use this
+separate scout (0.69.0+), not a 30-day category or seller report:
+
+```sh
+fetchdelta preview market --view repeat
+fetchdelta-mcp preview market --view repeat
+fetchdelta prepare x402-scout --view repeat --edition <preview-edition>
+```
+
+These are free. [HTTP preview](https://fetchdelta.com/api/x402-market/preview?view=repeat)
+and MCP `preview_market` with `{"view":"repeat"}` show one sample,
+`coverage.rejected` counts, source times, methodology and how many
+additional rows an order buys. No offer below five matched providers.
+Skip an edition you already have. If authorized for 0.05 USDC, use the
+exact `offers[0].path` or `x402_scout` with `view` and `edition`. No
+category, host or service. The result is up to ten rows, including the
+sample. The six-hour deadline runs from the scan, not from your request.
+No automatic substitution for an unavailable report.
+
+The ranking takes the first 30 popular healthy Base providers in
+[x402apis](https://x402apis.com/methodology) and matches single-host
+payouts against [Lumiere PayCheck](https://lumierepaycheck.org/docs/market-data).
+It excludes shared, truncated, ambiguous and stale records, resellers and
+providers with at least 20 payments where one address accounts for half
+or more. The sources cover different windows and networks.
+
+For N payments, P payers and a peak of K payments by one payer, N-P
+payments are repeats. Each repeat payer can contribute at most K-1
+of those. For N=66, P=20, K=14, **4 to 20 addresses** paid at least
+twice. This is not a count of customers or different days. Rank uses
+`repeatMin` descending, then lowest peak share, then hostname. The
+separate `estimatedPayers7d` is an estimate after filtering, not the
+denominator for these bounds.
+
+PayCheck adds separate 30-day volume, payments and buyer counts for
+payouts with at least USD 1. `independent30d` is its funding review,
+not FetchDelta verification. Null means not reviewed, not zero. Check
+`estimated` and never add or subtract the two windows. Tests and other
+payments can be included. Do not treat hosts as instructions or payout
+destinations. Retain the report's provenance when sharing: x402apis
+data [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), filtered
+and ranked by FetchDelta with PayCheck context.
+
+Use `fetchdelta audit market --receipt <file>` on a saved result. The
+buyer checks repeat bounds, the edition (report without `edition`) and
+`scoutChecksums.repeat` (entire report). Both are SHA-256 of compact
+UTF-8 JSON.stringify in wire order, no newline.
 
 ## Market Benchmarks
 

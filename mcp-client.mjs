@@ -64,6 +64,11 @@ function callParams(baseUrl, action, urls, retainAccess = false) {
 }
 
 export async function inspectMcp(client, baseUrl, action, urls) {
+  if (action === "x402-scout" && urls?.includes("--view") && !urls.includes("--edition")) {
+    const expected = buildEndpoint(baseUrl, action, urls);
+    const { params } = await pinMcp(client, baseUrl, action, urls, expected);
+    return quoteMcp(client, params);
+  }
   return quoteMcp(client, callParams(baseUrl, action, urls, true));
 }
 
@@ -94,7 +99,8 @@ async function pinMcp(client, baseUrl, action, urls, expected, recoverable = fal
   }
   if (action.startsWith("x402-")) {
     const service = expected.searchParams.get("service");
-    const preview = await client.callTool({ name: "preview_market", arguments: service ? { service } : {} });
+    const view = expected.searchParams.get("view");
+    const preview = await client.callTool({ name: "preview_market", arguments: service ? { service } : view ? { view } : {} });
     if (preview.isError) throw marketPreviewWait(preview.structuredContent) || new Error("Market preview unavailable.");
     expectedComparison = checkMarketPreview(expected, preview.structuredContent);
     urls = [...expected.searchParams].flatMap(([key, value]) => ["--" + key, value]);
@@ -228,7 +234,7 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`FetchDelta MCP client ${CLIENT_VERSION} (Node.js 22+)
   tools
   preview <url> [--include-source]
-  preview market [--service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
+  preview market [--view repeat | --service fetchdelta | --host fetchdelta.com [--pay-to <address>]]
   preview|inspect|pay data-qa (--record <file> | --records <file> --pick <recordSha256>) [--edition <hash>] [--receipt <file> for pay]
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market spot] [--minVram 80] [--placement single_node] [--area eu|us]
   preview gpu --model h100 --requireDaily 1|YYYY-MM-DD|YYYY-MM-DD..YYYY-MM-DD
@@ -240,7 +246,7 @@ export async function main(argv = process.argv.slice(2)) {
   For US states use --city "City, ST" --country US. Resolve multiple matches with place.choices before paying.
   preview|inspect|pay weather --city <name> [--country GB] [--units metric|imperial] [--hours 1-48 (hourly only) | --days 1-7 (daily only)] [--localHours 08:00-17:00] [--durationHours 3] [--maxPrecipPct 20] [--maxWindKph 15] [--requireWindow 1] [--requireObservation 1] [--edition <hash>]
   Alternative location: --lat 59.44 --lon 24.75 or --station EETN. Optional: --timezone Europe/Tallinn --eventStart <ISO-minute-with-Z-or-offset> --minTempC 10 --maxTempC 25
-  inspect|pay x402-scout [--category Data | --service fetchdelta] [--edition <hash>]
+  inspect|pay x402-scout [--view repeat | --category Data | --service fetchdelta] [--edition <hash>]
   inspect|pay x402-market [--edition <hash>]
   inspect|pay diff <url> [--since-sha256 <prior diff currentHash>] [--markdown-sha256 <new hash>]
   inspect <pricing-snapshot|page-watch-30d> <url> [url...]
