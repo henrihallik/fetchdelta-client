@@ -5,7 +5,7 @@ import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "no
 import { gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 
-export const CLIENT_VERSION = "0.71.0";
+export const CLIENT_VERSION = "0.72.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -79,7 +79,7 @@ export function buildEndpoint(baseUrl, action, urls = []) {
         key === "model" ? action !== "gpu-history" && /^[a-z0-9][a-z0-9-]{0,47}$/i.test(value) : action === "gpu-prices" && (
         (key === "market" && ["spot", "on_demand", "both"].includes(value)) ||
         (key === "placement" && ["any", "single_node"].includes(value)) ||
-        (key === "area" && ["eu", "us"].includes(value)) ||
+        (key === "area" && Object.hasOwn(gpuLocations, value)) ||
         (key === "requireDaily" && requiredCloses(value) !== null) ||
         (["gpus", "minVram", "hours"].includes(key) && /^[1-9]\d{0,3}$/.test(value) &&
           Number(value) <= (key === "hours" ? 8760 : 1024)));
@@ -680,6 +680,16 @@ export const gpuLocations = {
     "Minneapolis, MN, United States", "New York, United States", "North Texas, USA", "S. California, USA",
     "Texas, United States", "Utah, USA", "Virginia, USA",
   ]),
+  au: new Set(["Australia"]),
+  ca: new Set(["Canada", "Montreal, Canada"]),
+  de: new Set(["Germany", "Frankfurt, Germany", "Nuremberg, Germany"]),
+  fi: new Set(["Finland", "Helsinki, Finland"]),
+  fr: new Set(["France", "Paris, France"]),
+  gb: new Set(["United Kingdom"]),
+  id: new Set(["Indonesia"]),
+  in: new Set(["India", "Chennai, India", "Noida, India"]),
+  jp: new Set(["Japan"]),
+  no: new Set(["Norway", "Oslo, Norway"]),
 };
 
 function utcDay(date) {
@@ -4069,14 +4079,14 @@ export async function main(argv = process.argv.slice(2)) {
     A different price prints JSON and exits 2 before any payout lookup.
     Unpaid JSON or PAYMENT-REQUIRED. Inspect offline; check sends only host to FetchDelta.
   shortlist data-qa --records <directory.json> [--limit 1..10] (T1 only, offline)
-  shortlist gpu --hf-mem <estimate.json | -> --hours 24 [--market on_demand|spot] [--area eu|us] [--budgetUsd 50]
+  shortlist gpu --hf-mem <estimate.json | -> --hours 24 [--market on_demand|spot] [--area ${Object.keys(gpuLocations).join("|")}] [--budgetUsd 50]
     Reads a local inference estimate. Free single-node family previews only, no wallet or booking.
   preview|inspect|prepare|pay data-qa (--record <file> | --records <file> --pick <recordSha256>) [--edition <hash>] [--receipt <file> for pay]
   audit data-qa --receipt <file> [--a2a-card <file>] [--mcp-card <file>] (offline)
   audit delivery --receipt <file> [--request-sha256 <hash from prepare>] [--sample] (offline)
   audit seller --receipt <file> (offline)
   audit market --receipt <file> (offline, full report or category scout)
-  preview gpu [--model h100] [--gpus 8] [--hours 24] [--market on_demand|spot|both] [--minVram 80] [--placement single_node] [--area eu|us]
+  preview gpu [--model h100] [--gpus 8] [--hours 24] [--market on_demand|spot|both] [--minVram 80] [--placement single_node] [--area ${Object.keys(gpuLocations).join("|")}]
   preview gpu --model h100 --requireDaily 1|YYYY-MM-DD|YYYY-MM-DD..YYYY-MM-DD
   audit gpu [same options, or --receipt <gpu-prices-receipt>] (read-only)
   preview gpu --model h100 --hours 24 --budgetUsd 500 (free sizing only, no --gpus)

@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.71.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.72.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.71.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.72.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.71.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.72.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.71.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.72.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1343,7 +1343,7 @@ The weekly series comes from [GetDeploying GPU rental price history](https://get
 
 - `fetchdelta preview gpu --model h100 --market both --hours 1` shows both free samples. With `--market both` use one model and no requireDaily. For $0.02 the single `gpu-prices` result includes two rankings, each with at least two providers. Top-level fields are on demand; spot has the second ranking. Cheapest rows may differ. Check `matchedOfferCount` first: `matchedPairs` only compare the same provider listing, GPU variant, unit, region and timestamp. `onDemandMinusSpotUsd` is a whole-workload difference, not guaranteed savings. No pair means no matched spread. Use `fetchdelta audit gpu --model h100 --market both --hours 1` to check the samples. Compact rental IDs such as `rtx4090` also work; retain qualifiers such as Ti and Super.
 - `gpu-prices` compares the cheapest matching rate per provider, ranked by whole-unit cost. Options: `--model h100` (family or variant), `--gpus 1` (1-1024 concurrent GPUs), `--hours 24` (1-8760), `--market on_demand`, `spot` or `both`, and optional `--minVram 80` (GB per GPU). Use `--placement single_node` to require one listed unit. Check `singleNodeProviders` before paying. For multiple GPUs, `--placement any` (default) also includes `singleNode.ranking` when available and `singleNode.premiumUsd` above the cheapest unrestricted estimate. Per-GPU rates assume linear scaling; node prices bill all GPUs on a node. Verify interconnect separately. Variants can differ in performance. The source rate snapshot must be less than 14 days old, weekly data under four days old. Spot instances may be interrupted. Verify capacity, configurations, taxes and add-ons separately.
-- Add `--area eu` or `--area us` to a rental preview, audit or comparison to rank only recognized single-region listings in the European Union or United States. For example, `fetchdelta audit gpu --model h100 --area eu` checks the sample price and source location without a wallet. No location inference from opaque region IDs or multiple sites. This does not verify physical residence, availability or compliance. Worldwide benchmarks, history and archive offers are omitted with this filter. A comparison needs at least two matching providers.
+- Add `--area` to restrict the rental preview, budget, audit or comparison to recognized single-region listings. Use `eu` (European Union), `us` (United States), `au` (Australia), `ca` (Canada), `de` (Germany), `fi` (Finland), `fr` (France), `gb` (United Kingdom), `id` (Indonesia), `in` (India), `jp` (Japan) or `no` (Norway). For example, `fetchdelta audit gpu --model h100 --area fi` checks the sample price and source location without a wallet. Check `query.area` and `comparisonAvailable` before signing. Stop on a missing or mismatched area or fewer than two providers in any requested market. No location inference from opaque region IDs or multiple sites. This does not verify physical residence, availability or compliance. Worldwide benchmarks, history and archive offers are omitted with this filter. A comparison needs at least two matching providers.
 - `gpu-history` delivers a JSON dataset with source information, column names (`columns`), weekly arrays (`rows`), benchmarks and rate objects (`rates`). It includes spot spreads, reservation break-even utilization and exact 4/13/26/52-week trends. Comparisons need three or more providers on each side. Missing comparisons are null. The latest week can change. Coverage varies by model. No model or workload options.
 
 - `gpu-series` returns the weekly rows for one family as plain JSON, without daily indexes or rental listings. Pick the family ID in `archive.models`, for example `--model nvidia-h100`. Check `history.series` for dates, gaps and comparison counts per term. At least one term needs two weeks with three or more providers. The summary weights qualifying weeks equally and skips missing spreads; `cheaperWeeks` counts strictly negative spreads. The full archive includes these rows.
