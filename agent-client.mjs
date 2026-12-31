@@ -5,7 +5,7 @@ import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "no
 import { gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 
-export const CLIENT_VERSION = "0.72.0";
+export const CLIENT_VERSION = "0.73.0";
 
 const PRODUCTS = {
   resolve: { path: "/api/resolve", maxUrls: 1, price: "0.002" },
@@ -2451,6 +2451,57 @@ export function verifyGpuComparison(body, expected) {
   return expected === sha256(JSON.stringify(committed));
 }
 
+const gpuReadUsage = "Use read gpu-index --receipt <file> --request-sha256 <approved digest> --dates YYYY-MM-DD..YYYY-MM-DD (2 to 90 UTC closes).";
+
+export function readGpuIndex(receipt, { expectedRequestSha256, trustedKey, dates } = {}) {
+  const days = typeof dates === "string" && requiredCloses(dates);
+  if (!isHash(expectedRequestSha256) || !(days?.length >= 2)) throw Error(gpuReadUsage);
+  const proof = auditDelivery(receipt, { trustedKey, expectedRequestSha256 });
+  const { body, previewComparisonSha256 } = receipt;
+  const { query, dailyIndex: index, provenance, comparisonSha256 } = body;
+  // A signed recovery can lack the separate preview digest. Always check the
+  // commitment inside the signed body; never ignore a supplied preview digest.
+  if (proof.path !== PRODUCTS["gpu-prices"].path || !isHash(proof.edition) ||
+      !verifyGpuComparison(body, comparisonSha256) ||
+      (previewComparisonSha256 !== undefined && previewComparisonSha256 !== comparisonSha256) ||
+      !matchesDaily({ ...query, requireDaily: query?.requireDaily ?? "1" }, index, query?.requireDaily ?? "1", false) ||
+      !validGpuRanking(body)) {
+    throw Error("Expected a complete signed GPU comparison with a daily index matching the approved request.");
+  }
+  const selected = index.rows.filter(r => r.date >= days[0] && r.date <= days.at(-1));
+  if (selected.length !== days.length || selected.some((r, i) => r.date !== days[i])) {
+    throw Error("Missing UTC close in the saved range. No interpolation or repurchase.");
+  }
+  const change = (a, b) => {
+    const pct = 100 * (b / a - 1);
+    if (!Number.isFinite(pct)) throw Error("Invalid GPU index change.");
+    return Number(pct.toFixed(3));
+  };
+  const rows = selected.map(({ date, close }, i) => ({ date, close,
+    change1dPct: i ? change(selected[i - 1].close, close) : null }));
+  const { daily, sources, license, changes } = provenance;
+  return {
+    savedGpuIndex: true, freshnessChecked: false, edition: proof.edition, requestSha256: proof.requestSha256,
+    comparisonSha256, gpuId: index.gpuId, ticker: index.ticker, basis: index.basis,
+    provenance: { daily, source: sources?.daily, license, changes },
+    intervals: rows.length - 1, changePct: change(rows[0].close, rows.at(-1).close),
+    lowestClose: rows.reduce((a, b) => b.close < a.close ? b : a),
+    highestClose: rows.reduce((a, b) => b.close > a.close ? b : a), rows,
+  };
+}
+
+async function readGpuIndexFile(args) {
+  const [fileFlag, file, hashFlag, expectedRequestSha256, flag, dates] = args;
+  if (args.length !== 6 || fileFlag !== "--receipt" || !file || file.startsWith("--") ||
+      hashFlag !== "--request-sha256" || !isHash(expectedRequestSha256) || flag !== "--dates" ||
+      !(requiredCloses(dates)?.length >= 2)) throw Error(gpuReadUsage);
+  const bytes = await readBoundedFile(file, 1024 * 1024, "Expected one private GPU receipt up to 1 MiB.");
+  let receipt;
+  try { receipt = JSON.parse(bytes.toString("utf8")); }
+  catch { throw Error("Invalid GPU receipt JSON. Keep the original file. Do not repurchase."); }
+  return readGpuIndex(receipt, { expectedRequestSha256, dates });
+}
+
 export function verifyGpuSeries(body, expected) {
   if (!body || !/^[0-9a-f]{64}$/.test(expected) || expected !== body.seriesSha256) return false;
   const { columns, rows, summary, model } = body;
@@ -4088,6 +4139,7 @@ export async function main(argv = process.argv.slice(2)) {
   audit market --receipt <file> (offline, full report or category scout)
   preview gpu [--model h100] [--gpus 8] [--hours 24] [--market on_demand|spot|both] [--minVram 80] [--placement single_node] [--area ${Object.keys(gpuLocations).join("|")}]
   preview gpu --model h100 --requireDaily 1|YYYY-MM-DD|YYYY-MM-DD..YYYY-MM-DD
+  read gpu-index --receipt <file> --request-sha256 <approved digest> --dates YYYY-MM-DD..YYYY-MM-DD (offline)
   audit gpu [same options, or --receipt <gpu-prices-receipt>] (read-only)
   preview gpu --model h100 --hours 24 --budgetUsd 500 (free sizing only, no --gpus)
   audit pricing-snapshot --receipt <file> (offline)
@@ -4134,6 +4186,10 @@ Watch purchases require --receipt. The private token is stored with mode 0600.
 Paid calls need: npm install --ignore-scripts @x402/fetch@2.34.0 @x402/evm@2.34.0 viem@2.58.14
 Environment: API_BASE_URL (default https://fetchdelta.com), EVM_PRIVATE_KEY,
 MAX_PAYMENT_USDC (default product price), PAYMENT_NETWORK (default eip155:8453).`);
+      return;
+    }
+    if (mode === "read" && action === "gpu-index") {
+      console.log(JSON.stringify(await readGpuIndexFile(args)));
       return;
     }
     if (mode === "read" && action === "weather") {

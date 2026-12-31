@@ -14,7 +14,7 @@ as a dependency uses the parent project's lockfile instead. The guides
 alone need no dependencies. [Report vulnerabilities privately](SECURITY.md).
 
 ```sh
-npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.72.0
+npm install --ignore-scripts github:henrihallik/fetchdelta-client#v0.73.0
 npx --no-install fetchdelta --help
 ```
 
@@ -34,12 +34,12 @@ For [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills/), us
 
 ### Install the guides as one plugin
 
-[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.72.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
+[FetchDelta Tools](https://github.com/henrihallik/fetchdelta-client/tree/v0.73.0) is a GitHub plugin source, not a listing in an official store. Review its five Markdown guides before adding it. They require no npm install, configure no MCP servers or hooks, and have no built-in access to a wallet. HTTP previews require internet access; purchasing is separate.
 
 With [Codex CLI](https://developers.openai.com/plugins/build/plugins):
 
 ```sh
-codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.72.0
+codex plugin marketplace add henrihallik/fetchdelta-client --ref v0.73.0
 codex plugin list --marketplace fetchdelta-tools --available --json
 codex plugin add fetchdelta@fetchdelta-tools
 ```
@@ -54,7 +54,7 @@ In [Claude Code](https://code.claude.com/docs/en/discover-plugins):
 For [Gemini CLI](https://geminicli.com/docs/extensions/reference/) the repo includes a skills extension:
 
 ```sh
-gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.72.0
+gemini extensions install https://github.com/henrihallik/fetchdelta-client --ref v0.73.0
 ```
 
 Try in a new session: "Using compare-gpu-rentals, check the free preview for eight H100 SXM GPUs on one node for 24 hours. Return the number of matching providers and source date. Do not spend or sign anything." The preview shows one estimate, not the provider ranking.
@@ -1367,6 +1367,18 @@ fetchdelta preview gpu --model h100 --requireDaily 2026-12-12..2026-12-14
 Replace example dates with the completed UTC dates you need. Check `dailyIndex.gpuId`, `dailyIndex.dates` and `dailyIndex.sample`. Stop if the sample suffices or there is no `purchaseByTask.rentalComparison`. A single date requires that close. A range requires **every** date, including endpoints, at most 90 days. An old date, a gap or an unsupported model can leave no offer.
 
 The 0.02 USDC comparison includes all available `dailyIndex.rows`, not just the requested dates. The weekly product is not a substitute. Keep the same `--model`, `--requireDaily` and `--edition` on `prepare gpu-prices` and any separately authorized purchase.
+
+#### Read saved GPU index changes offline
+
+For the latest 1-day or 7-day change, read the free `dailyIndex.sample.change1dPct` or `change7dPct` first. A null value means unavailable. A 30-day change takes **31** consecutive UTC closes, not 30. These are completed days, not rolling hours.
+
+For a signed `gpu-prices` receipt you already have, use the request hash from the approved prepare step. No wallet, network access or new purchase is needed:
+
+```sh
+fetchdelta read gpu-index --receipt private-gpu.json --request-sha256 "$APPROVED_REQUEST_SHA256" --dates 2026-11-30..2026-12-30
+```
+
+Replace both dates with a covered UTC range (2 to 90 closes inclusive). The command checks the delivery signature, request digest and comparison checksum, then fails on any gap. It returns the saved GPU ID and basis, source attribution, dated closes, daily percentage changes within the range, the lowest and highest closes (earliest on ties) and `changePct` from first to last. The first row has no change within the range. This is a historical calculation, not a freshness or inventory check. Keep the receipt private.
 
 Both CLI buyers check coverage and pin the preview edition before signing. An optional `--edition <hash>` restricts the request to a specific edition. Check your own saved editions to avoid repeat purchases. With an explicitly authorized budget, use either client:
 
